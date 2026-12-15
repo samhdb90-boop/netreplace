@@ -11,12 +11,13 @@ import { chromiumAdapter } from '../adapters/chromium';
 import { firefoxAdapter } from '../adapters/firefox';
 import { matrixFor } from '../shared/capabilities';
 import type { Coverage, Reply, Request, StateReply } from '../shared/messages';
-import { originOf, validatePresetUrl } from '../shared/scope';
+import { grantsOrigin, originOf, validatePresetUrl } from '../shared/scope';
 import { makeSnapshot } from '../shared/schema';
 import { DocStore } from '../shared/store';
 import { runBodyStage, runHeaderStage } from '../shared/engine/transform';
 import type { StageMeta } from '../shared/types';
 import { isFirefox } from '../shared/api';
+import { clearSite } from './reset';
 import { GlobalController } from './sessions';
 
 declare const __TARGET__: 'chromium' | 'firefox';
@@ -72,41 +73,14 @@ if (chrome.tabs.onReplaced !== undefined) {
 }
 
 // Permission grants change coverage → patterns may broaden/narrow.
-chrome.permissions.onAdded.addListener(() => void sessions.docChanged());
-chrome.permissions.onRemoved.addListener(() => void sessions.docChanged());
+chrome.permissions.onAdded.addListener(() => void sessions.refreshGrants());
+chrome.permissions.onRemoved.addListener(() => void sessions.refreshGrants());
 
 /* ------------------------------------------------------------- coverage */
 
-/** Does the granted pattern list cover the exact origin o? */
-function grantsOrigin(patterns: string[], o: string): boolean {
-  let url: URL;
-  try {
-    url = new URL(o);
-  } catch {
-    return false;
-  }
-  const scheme = url.protocol.replace(':', '');
-  for (const p of patterns) {
-    if (p === '<all_urls>' || p === '*://*/*') return true;
-    const m = /^(\*|http|https):\/\/(\*|\*\.[^/]+|[^/]+)\/\*$/.exec(p);
-    if (!m) continue;
-    const [, ps, ph] = m;
-    if (ps !== '*' && ps !== scheme) continue;
-    if (ph === '*') return true;
-    const [phost] = ph!.split(':');
-    if (phost!.startsWith('*.')) {
-      const base = phost!.slice(2);
-      if (url.hostname === base || url.hostname.endsWith(`.${base}`)) return true;
-    } else if (url.hostname === phost) {
-      return true;
-    }
-  }
-  return false;
-}
-
 async function coverage(): Promise<Coverage> {
   const snap = makeSnapshot(store.doc);
-  const needsAll = snap.activeRules.some((r) => r.scope.kind === 'all');
+  const needsAll = snap.activeRules.some((r) => r.scope.kind === 'all' || r.scope.kind === 'tab');
   const required = new Set<string>();
   for (const r of snap.activeRules) {
     if (r.scope.kind === 'site' && r.destinationOrigin !== '')
@@ -137,100 +111,27 @@ async function coverage(): Promise<Coverage> {
 
 /* ------------------------------------------------------------ reset flow */
 
-/** Data categories cleared by Reset & open (history excluded on purpose). */
-const RESET_DATA: Record<string, boolean> = {
-  cookies: true,
-  localStorage: true,
-  indexedDB: true,
-  serviceWorkers: true,
-  cacheStorage: true,
-  fileSystems: true,
-  webSQL: true,
-};
+let resetting = false;
 
-interface ResetOutcome {
-  ok: boolean;
-  partial: boolean;
-  failures: string[];
-}
-
-async function removeDataFor(url: URL, mode: 'site' | 'all'): Promise<ResetOutcome> {
-  const failures: string[] = [];
-  const origins = mode === 'site' ? [url.origin] : undefined;
-  const hostnames = mode === 'site' ? [url.hostname] : undefined;
-  // Try progressively smaller category sets — engines disagree on which
-  // data types exist and which accept origin filters.
-  let remaining = { ...RESET_DATA };
-  for (let i = 0; i < 4; i++) {
-    try {
-      // `hostnames` is Firefox-only — Chrome's RemovalOptions rejects it.
-      const opts: Record<string, unknown> =
-        origins !== undefined
-          ? TARGET === 'firefox'
-            ? { origins, hostnames: hostnames!, since: 0 }
-            : { origins, since: 0 }
-          : { since: 0 };
-      await chrome.browsingData.remove(
-        opts as chrome.browsingData.RemovalOptions,
-        remaining as chrome.browsingData.DataTypeSet,
-      );
-      return { ok: true, partial: failures.length > 0, failures };
-    } catch (e) {
-      const msg = (e as Error).message || 'browsingData.remove failed';
-      if (msg.includes('not supported') || msg.includes('unknown') || msg.includes('Invalid')) {
-        // Drop the named category and retry.
-        const m = /dataToRemove\.(\w+)/.exec(msg);
-        const key = m?.[1];
-        if (key && key in remaining) {
-          failures.push(key);
-          delete remaining[key];
-          continue;
-        }
-        // Unknown specific category → fall back to the safe minimal set.
-        failures.push(msg);
-        remaining = { cookies: true, localStorage: true };
-      } else {
-        failures.push(msg);
-        break;
-      }
-    }
-  }
-  const succeeded = Object.keys(failures).length < Object.keys(RESET_DATA).length;
-  return { ok: succeeded && failures.length === 0, partial: failures.length > 0, failures };
-}
-
-async function resetAndOpen(
-  mode: 'site' | 'all',
-  urlOverride?: string,
-): Promise<ResetOutcome> {
-  const preset =
-    urlOverride !== undefined && urlOverride !== ''
-      ? urlOverride
-      : store.doc.settings.resetPresetUrl;
-  const u = validatePresetUrl(preset);
-  if (u === null) return { ok: false, partial: false, failures: ['no valid preset URL'] };
-  sessions.suspend();
-  let result: ResetOutcome;
+async function resetAndOpen(raw: string): Promise<Reply> {
+  const url = validatePresetUrl(raw);
+  if (!url) return { ok: false, error: 'Invalid reset URL' };
+  if (resetting) return { ok: false, error: 'Reset already running' };
+  resetting = true;
   try {
-    result = await removeDataFor(u, mode);
+    const has = await chrome.permissions.contains({ permissions: ['browsingData'] });
+    if (!has) return { ok: false, error: 'Reset permission missing' };
+    sessions.suspend(url.origin);
+    const result = await clearSite(TARGET, url.href, (opts, data) =>
+      chrome.browsingData.remove(opts, data)).finally(() => sessions.resume());
+    if (!result.ok) return { ok: true, reset: result };
+    const opened = await sessions.openWithRules(url.href);
+    if (!opened.ok) return { ok: false, error: 'Reset completed. ' + opened.error + ' Retry with Open with rules.' };
+    return { ok: true, reset: result };
   } finally {
-    // Resume BEFORE opening so the armed tab can attach — suspension must
-    // gate transforms, not arming.
-    await sessions.resume();
+    resetting = false;
+    broadcast();
   }
-  // Always open the preset — a partial reset still clears most data and the
-  // user asked for the page; unsupported categories ride along in failures.
-  return openPresetAfterReset(result, preset);
-}
-
-async function openPresetAfterReset(result: ResetOutcome, preset: string): Promise<ResetOutcome> {
-  const opened = await sessions.openWithRules(preset);
-  if (!opened.ok) {
-    result.ok = false;
-    result.partial = true;
-    result.failures.push(`open: ${opened.error ?? 'failed'}`);
-  }
-  return result;
 }
 
 /* --------------------------------------------------------- message router */
@@ -310,11 +211,8 @@ async function handle(req: Request): Promise<Reply> {
         return r.ok ? { ok: true } : { ok: false, error: r.error ?? 'open failed' };
       }
       case 'resetAndOpen': {
-        const has = await chrome.permissions.contains({ permissions: ['browsingData'] });
-        if (!has) return { ok: false, error: 'browsingData permission not granted' };
-        const reset = await resetAndOpen(req.mode, req.url);
-        broadcast();
-        return { ok: true, reset };
+        if (req.mode !== 'site') return { ok: false, error: 'Only site reset is supported' };
+        return await resetAndOpen(req.url ?? store.doc.settings.resetPresetUrl);
       }
       case 'test': {
         const snap = {
@@ -384,6 +282,14 @@ async function handle(req: Request): Promise<Reply> {
 }
 
 chrome.runtime.onMessage.addListener((req: Request, _sender, sendResponse) => {
+  if (req.kind === 'resetAndOpen' || req.kind === 'openWithRules') {
+    const trusted = ['popup/index.html', 'manager/index.html'].some(
+      path => _sender.url === chrome.runtime.getURL(path));
+    if (_sender.id !== chrome.runtime.id || !trusted) {
+      sendResponse({ ok: false, error: 'Open the NetReplace popup first' });
+      return false;
+    }
+  }
   void handle(req).then(sendResponse);
   return true; // async response
 });

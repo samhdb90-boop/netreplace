@@ -1,7 +1,7 @@
 {
   "name": "netreplace",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Developer/QA browser extension: ordered HTTP match-and-replace rules on sites you own or are authorized to test.",
   "type": "module",
   "scripts": {

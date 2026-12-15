@@ -1,3 +1,4 @@
+import { originPattern } from '../shared/scope';
 /** Typed client for UI → background messaging. */
 
 import type {
@@ -72,7 +73,7 @@ export function onPush(fn: (e: PushEvent) => void): () => void {
 
 export async function permissionContains(origin: string): Promise<boolean> {
   try {
-    return await chrome.permissions.contains({ origins: [`${origin}/*`] });
+    return await chrome.permissions.contains({ origins: [originPattern(origin)] });
   } catch {
     return false;
   }
@@ -84,7 +85,7 @@ export async function requestOrigins(origins: string[]): Promise<boolean> {
   try {
     const patterns = origins.includes('*')
       ? ['http://*/*', 'https://*/*']
-      : origins.map((o) => `${o}/*`);
+      : origins.map((o) => originPattern(o));
     return await chrome.permissions.request({ origins: patterns });
   } catch {
     return false;

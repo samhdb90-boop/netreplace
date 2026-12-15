@@ -66,15 +66,7 @@ export function RuleEditor({ rule, doc, topOrigin, tabId, caps, onChange }: Rule
   };
 
   const commitOrigins = (raw: string) => {
-    const seen = new Set<string>();
-    const origins: string[] = [];
-    for (const part of raw.split(',')) {
-      const o = part.trim();
-      if (o !== '' && originOf(o) === o && !seen.has(o)) {
-        seen.add(o);
-        origins.push(o);
-      }
-    }
+    const origins = [...new Set(raw.split(',').map(part => part.trim()))];
     set('scope', { kind: 'sites', origins });
   };
 
@@ -129,7 +121,7 @@ export function RuleEditor({ rule, doc, topOrigin, tabId, caps, onChange }: Rule
           onChange={(e) => set('target', e.target.value as RuleTarget)}
         >
           <optgroup label="Bodies">
-            <option value="request-body">{TARGET_LABELS['request-body']}</option>
+            <option disabled={caps['request-body'] === 'unavailable'} value="request-body">{TARGET_LABELS['request-body']}</option>
             <option value="response-body">{TARGET_LABELS['response-body']}</option>
           </optgroup>
           <optgroup label="Headers">
@@ -163,9 +155,8 @@ export function RuleEditor({ rule, doc, topOrigin, tabId, caps, onChange }: Rule
           </p>
         )}
         {rule.scope.kind === 'site' && (
-          <p className="muted small">
-            Applies only to <span className="mono">{rule.destinationOrigin || '—'}</span>.
-          </p>
+          <input aria-label="Site origin" placeholder="https://example.com"
+            value={rule.destinationOrigin} onChange={e => set('destinationOrigin', e.target.value)} />
         )}
         {rule.scope.kind === 'tab' && (
           <p className="muted small">
@@ -181,7 +172,7 @@ export function RuleEditor({ rule, doc, topOrigin, tabId, caps, onChange }: Rule
               key={`sites-${rule.id}`}
               defaultValue={rule.scope.origins.join(', ')}
               placeholder="https://a.example, https://api.example"
-              onBlur={(e) => commitOrigins(e.target.value)}
+              onChange={(e) => commitOrigins(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') commitOrigins((e.target as HTMLInputElement).value);
               }}
@@ -450,20 +441,6 @@ export function RuleEditor({ rule, doc, topOrigin, tabId, caps, onChange }: Rule
                 <option key={g.id} value={g.id}>{g.name}</option>
               ))}
             </select>
-          </div>
-        )}
-        {(rule.scope.kind === 'site' || rule.scope.kind === 'sites') && (
-          <div className="field">
-            <label htmlFor="re-origin">Recorded origin</label>
-            <input
-              id="re-origin"
-              className="mono"
-              value={rule.destinationOrigin}
-              onChange={(e) => set('destinationOrigin', e.target.value)}
-            />
-            <p className="muted small">
-              The "This site" target and the seed for "Selected sites".
-            </p>
           </div>
         )}
       </details>

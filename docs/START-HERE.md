@@ -28,10 +28,10 @@ listing and no store approval is claimed.
 
 1. Open your test site — for example `http://127.0.0.1:18080/` from
    `npm run demo`.
-2. Click the NetReplace icon → turn the **master switch ON**.
-3. **New rule** → keep "Request body", scope **This site**, Find `445`,
+2. In a disposable profile, open the NetReplace popup.
+3. **New rule** → choose "Request body" on Chromium, scope **This site**, Find `445`,
    Replace `543` → **Save**.
-4. The browser asks for permission to read/change data on the site — approve.
+4. Turn the master switch ON. The browser asks for permission to read/change data on the site — approve.
    (On Chrome/Edge you'll also see a "… is debugging this browser" notice —
    that's how Chromium intercepts traffic. Turn the master **OFF** to dismiss
    it.)
@@ -42,9 +42,13 @@ listing and no store approval is claimed.
 ### Scope menu (per rule)
 
 - **All sites** — applies to every permitted destination.
-- **Selected sites** — only origins you check.
+- **Selected sites** — only the destination origins you enter.
 - **This site** — only the origin the rule was created for.
-- **This tab** — this site *and* this browser tab (rebound each session).
+- **This tab** — the bound tab across permitted sites. Rebind after a restart.
+
+## Open or reset
+
+Use **Open with rules** for a new tab without deleting data. **Reset & open** clears site data first. A saved preset takes priority over the current tab. Check the displayed origin. Chromium may also clear sibling-domain cookies. Reset keeps browser history. Use a disposable profile.
 
 ## Update
 
@@ -52,8 +56,7 @@ listing and no store approval is claimed.
 2. Extract into the same folder, replacing the old files.
 3. On `chrome://extensions` click the reload icon on the NetReplace card
    (Firefox: reload the temporary add-on in `about:debugging`).
-4. Interception restarts cleanly — tab-scope bindings are re-created when
-   you next interact with a rule; the master switch honors the "resume"
+4. Interception restarts cleanly — use Bind to reconnect tab rules; the master switch honors the "resume"
    setting.
 
 ## Uninstall

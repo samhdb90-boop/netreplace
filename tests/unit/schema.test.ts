@@ -142,6 +142,8 @@ describe('v1→v2 migration', () => {
     expect(v.migrated).toBe(true);
     const rule = v.doc.rules[ruleId]!;
     expect(rule.scope).toEqual({ kind: 'site', origins: [] });
+    expect(rule.reviewScope).toBe(true);
+    expect(makeSnapshot(v.doc).activeRules).toEqual([]);
     expect(rule.destinationOrigin).toBe('https://legacy.test');
     expect(v.doc.master).toEqual({ on: false, resume: false });
     expect(v.doc.profiles[0]!.ruleIds).toContain(ruleId); // order preserved

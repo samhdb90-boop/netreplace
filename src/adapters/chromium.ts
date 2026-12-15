@@ -31,6 +31,9 @@ import {
   headerValueSafe,
   mediaEssence,
   ruleDirection,
+  ruleMatchesMeta,
+  charsetOf,
+  isBodyMediaEligible,
 } from '../shared/engine/filters';
 import { originOf, pathOf } from '../shared/scope';
 import { call } from '../shared/api';
@@ -65,7 +68,9 @@ interface RequestPausedParams {
 
 interface Pause {
   stage: FetchStage;
-  resolved: boolean;
+  expired: boolean;
+  done: Promise<void>;
+  finish: () => void;
   timer: ReturnType<typeof setTimeout>;
 }
 
@@ -143,8 +148,8 @@ class ChromiumTabAdapter implements TabSessionAdapter {
     };
   }
 
-  private gate(): AuthorizeResult {
-    return this.hooks.gate(this.tabId);
+  private gate(origin: string): AuthorizeResult {
+    return this.hooks.gate(this.tabId, origin);
   }
 
   /**
@@ -212,17 +217,19 @@ class ChromiumTabAdapter implements TabSessionAdapter {
     const patterns = this.buildPatterns();
     const key = JSON.stringify(patterns);
     if (key === this.patternsKey) return;
-    this.patternsKey = key;
     try {
       if (patterns.length === 0) {
         // Zero applicable work: release interception hooks, keep the
         // debugger session so re-enabling rules needs no reattach.
+        await Promise.all([...this.pauses.values()].map(p => p.done));
         await this.send('Fetch.disable', {});
       } else {
         await this.send('Fetch.enable', { patterns });
       }
+      this.patternsKey = key;
     } catch {
-      /* target may have gone away mid-reconfigure */
+      this.hooks.onInterruption(this.tabId, 'reconfiguration-failed');
+      return;
     }
   }
 
@@ -254,16 +261,8 @@ class ChromiumTabAdapter implements TabSessionAdapter {
 
   async stop(): Promise<void> {
     this.stopping = true;
-    // 1) Stop admitting new transformations → continue every outstanding
-    //    pause unchanged (drain).
-    for (const [requestId, p] of this.pauses) {
-      if (!p.resolved) {
-        clearTimeout(p.timer);
-        await this.continuePassthrough(requestId, p.stage).catch(() => undefined);
-        p.resolved = true;
-      }
-    }
-    this.pauses.clear();
+    // A body read owns its pause until the browser settles the command.
+    await Promise.all([...this.pauses.values()].map(p => p.done));
     // 2) Disable our Fetch domain and release only OUR session.
     try {
       if (this.attached) await this.send('Fetch.disable', {});
@@ -328,16 +327,14 @@ class ChromiumTabAdapter implements TabSessionAdapter {
       // Duplicate event for an owned request — keep first owner.
       return null;
     }
+    let finish!: () => void;
+    const done = new Promise<void>(resolve => { finish = resolve; });
     const pause: Pause = {
-      stage,
-      resolved: false,
+      stage, done, finish, expired: false,
+      // Expiring the edit must never send a competing continuation.
       timer: setTimeout(() => {
-        const existing = this.pauses.get(requestId);
-        if (existing && !existing.resolved) {
-          existing.resolved = true;
-          this.pauses.delete(requestId);
-          this.continuePassthrough(requestId, stage).catch(() => undefined);
-        }
+        pause.expired = true;
+        this.hooks.note(this.tabId, stage, '', '', 'slow-browser-command');
       }, PAUSE_TIMEOUT_MS),
     };
     this.pauses.set(requestId, pause);
@@ -345,7 +342,7 @@ class ChromiumTabAdapter implements TabSessionAdapter {
   }
 
   private untrack(requestId: string, p: Pause): void {
-    if (!p.resolved) p.resolved = true;
+    p.finish();
     clearTimeout(p.timer);
     this.pauses.delete(requestId);
   }
@@ -360,13 +357,13 @@ class ChromiumTabAdapter implements TabSessionAdapter {
     if (pause === null) return; // duplicate event — not ours to resolve again
     try {
       const meta = this.meta(p, stage);
-      const g = this.gate();
+      const g = this.gate(meta.destinationOrigin);
       if (!g.ok) {
         this.hooks.note(this.tabId, meta.direction, meta.method, meta.destinationOrigin, g.reason ?? 'out-of-scope');
         await this.continuePassthrough(requestId, stage);
         return;
       }
-      if (meta.destinationOrigin === '') {
+      if (p.responseErrorReason || meta.destinationOrigin === '') {
         this.hooks.note(this.tabId, meta.direction, meta.method, '', 'unknown-origin');
         await this.continuePassthrough(requestId, stage);
         return;
@@ -381,7 +378,7 @@ class ChromiumTabAdapter implements TabSessionAdapter {
       const tracked = this.pauses.get(requestId);
       if (tracked) this.untrack(requestId, tracked);
       else {
-        pause.resolved = true;
+        pause.finish();
         clearTimeout(pause.timer);
       }
     }
@@ -403,6 +400,7 @@ class ChromiumTabAdapter implements TabSessionAdapter {
     const wantBodyEdits = snap.activeRules.some((r) => r.target === 'request-body');
 
     // Header edits on the request header list.
+    let headerChanged = false;
     const headers: HeaderEntry[] = [];
     if (wantHeaderEdits) {
       // CDP may join same-name headers with '\n' — split back into entries so
@@ -413,13 +411,19 @@ class ChromiumTabAdapter implements TabSessionAdapter {
         if (!headerNameEditable(h.name).ok) continue;
         const r = runHeaderStage(snap, meta, h.name, h.value, lim);
         outcomes.push(...r.outcomes);
-        if (r.replacements > 0 && headerValueSafe(r.value)) h.value = r.value;
+        if (r.replacements > 0 && headerValueSafe(r.value) && h.value !== r.value) {
+          h.value = r.value;
+          headerChanged = true;
+        }
       }
     }
 
     // Body rewrite — only when we actually HAVE the complete post body.
     let newPostData: string | null = null;
-    if (wantBodyEdits && p.request.postData !== undefined) {
+    const charset = charsetOf(objHeaderGet(p.request.headers, 'content-type'));
+    if (wantBodyEdits && charset && !['utf-8', 'utf8'].includes(charset)) {
+      this.hooks.note(this.tabId, 'request', meta.method, meta.destinationOrigin, 'unsupported-charset');
+    } else if (wantBodyEdits && p.request.postData !== undefined) {
       if (p.request.postData.includes('�')) {
         // CDP delivered a lossy rendering of the body — never rewrite it.
         this.hooks.note(this.tabId, 'request', meta.method, meta.destinationOrigin, 'postdata-lossy');
@@ -434,12 +438,12 @@ class ChromiumTabAdapter implements TabSessionAdapter {
       this.hooks.note(this.tabId, 'request', meta.method, meta.destinationOrigin, 'missing-postdata');
     }
 
-    this.hooks.record(this.tabId, 'request', meta.method, meta.destinationOrigin, outcomes);
 
     const params: Record<string, unknown> = { requestId };
     if (newPostData !== null) params.postData = newPostData;
-    if (wantHeaderEdits) params.headers = headers;
+    if (headerChanged) params.headers = headers;
     await this.send('Fetch.continueRequest', params);
+    this.hooks.record(this.tabId, 'request', meta.method, meta.destinationOrigin, outcomes);
   }
 
   /* ----------------------------------------------------- response stage */
@@ -453,7 +457,8 @@ class ChromiumTabAdapter implements TabSessionAdapter {
     const lim = this.limits();
     const outcomes: RuleOutcome[] = [];
     const wantHeaderEdits = snap.activeRules.some((r) => r.target === 'response-header');
-    const wantBodyEdits = snap.activeRules.some((r) => r.target === 'response-body');
+    const wantBodyEdits = snap.activeRules.some((r) =>
+      r.target === 'response-body' && ruleMatchesMeta(r, meta).ok);
 
     const headers: HeaderEntry[] = (p.responseHeaders ?? []).map((h) => ({
       name: h.name,
@@ -477,7 +482,9 @@ class ChromiumTabAdapter implements TabSessionAdapter {
         if (!headerNameEditable(h.name).ok) continue;
         const r = runHeaderStage(snap, meta, h.name, h.value, lim);
         outcomes.push(...r.outcomes);
-        if (r.replacements > 0 && headerValueSafe(r.value)) h.value = r.value;
+        if (r.replacements > 0 && headerValueSafe(r.value) && h.value !== r.value) {
+          h.value = r.value;
+        }
       }
     }
     const headerChanged = editedHeaders.some(
@@ -508,7 +515,14 @@ class ChromiumTabAdapter implements TabSessionAdapter {
       }
     }
 
-    // Body path: bounded concurrency, then read whole body.
+    const charset = charsetOf(headerGet(headers, 'content-type'));
+    if (!isBodyMediaEligible(meta.mediaType) || (charset && charset !== 'utf-8' && charset !== 'utf8') ||
+        (meta.contentEncoding && meta.contentEncoding !== 'identity') || meta.method === 'HEAD' ||
+        status < 200 || [204, 205, 206].includes(status) || (status >= 300 && status < 400) ||
+        headerGet(headers, 'content-range') || /attachment/i.test(headerGet(headers, 'content-disposition') ?? '')) {
+      this.hooks.note(this.tabId, 'response', meta.method, meta.destinationOrigin, 'unsupported-media-or-encoding');
+      return this.continuePassthrough(requestId, 'response');
+    }
     if (this.bufferedBodies >= lim.maxBufferedBodies) {
       this.hooks.note(this.tabId, 'response', meta.method, meta.destinationOrigin, 'buffer-limit');
       await this.continuePassthrough(requestId, 'response');
@@ -520,24 +534,24 @@ class ChromiumTabAdapter implements TabSessionAdapter {
         body: string;
         base64Encoded: boolean;
       };
+      if (this.stopping || this.pauses.get(requestId)?.expired || !this.gate(meta.destinationOrigin).ok ||
+          snap.doc !== this.hooks.snapshot().doc) {
+        return this.continuePassthrough(requestId, 'response');
+      }
       const bytes = res.base64Encoded
         ? b64decode(res.body)
         : new TextEncoder().encode(res.body);
       if (bytes.length > lim.maxBodyBytes) {
         this.hooks.note(this.tabId, 'response', meta.method, meta.destinationOrigin, 'over-size-limit');
-        // Re-fulfill with ORIGINAL bytes (can't passthrough after body read
-        // without risking an undefined protocol state on some versions).
-        await this.send('Fetch.fulfillRequest', {
-          requestId,
-          responseCode: status,
-          responseHeaders: headers,
-          body: b64encode(bytes),
-        });
-        return;
+        return this.continuePassthrough(requestId, 'response');
       }
 
       const r = bodyBytesStage(snap, meta, bytes, lim, lim);
       outcomes.push(...r.outcomes);
+      if (!r.changed && !headerChanged) {
+        this.hooks.record(this.tabId, 'response', meta.method, meta.destinationOrigin, outcomes);
+        return this.continuePassthrough(requestId, 'response');
+      }
       const finalBytes = r.changed && r.body ? r.body : bytes;
       const finalHeaders = r.changed
         ? reconcileHeaders(editedHeaders, finalBytes.length)

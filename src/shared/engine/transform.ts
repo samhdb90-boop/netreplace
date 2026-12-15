@@ -334,7 +334,7 @@ export function validateRule(rule: Rule): string[] {
           errs.push(
             "Destination origin must be http(s) — or pick 'All sites' scope to match everything",
           );
-        if (u.pathname !== '/' || u.search !== '' || u.hash !== '')
+        if (u.username || u.password || u.pathname !== '/' || u.search !== '' || u.hash !== '')
           errs.push('Destination origin must be scheme://host[:port] only');
       } catch {
         errs.push(

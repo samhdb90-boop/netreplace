@@ -1,3 +1,5 @@
+> For this test build, see [0.2.1 changes and verification limits](docs/RELEASE-0.2.1.md). Earlier test results below apply to previous builds.
+
 # NetReplace
 
 Ordered HTTP match-and-replace rules for developers and QA — a Manifest V3

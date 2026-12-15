@@ -1,3 +1,5 @@
+> For this test build, see [0.2.1 changes and verification limits](RELEASE-0.2.1.md). Earlier test results below apply to previous builds.
+
 # NetReplace — architecture
 
 ## Layers

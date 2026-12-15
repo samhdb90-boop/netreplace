@@ -131,7 +131,7 @@ export function App() {
 
   const toggleRule = useCallback(
     async (r: Rule, enabled: boolean) => {
-      await docOp({ op: 'setRuleEnabled', id: r.id, enabled });
+      setError(await docOp({ op: 'setRuleEnabled', id: r.id, enabled }));
       void refresh();
     },
     [refresh],
@@ -140,7 +140,7 @@ export function App() {
   const bulk = useCallback(
     async (enabled: boolean) => {
       if (!rules.length) return;
-      await docOp({ op: 'bulkSetEnabled', ids: rules.map((r) => r.id), enabled });
+      setError(await docOp({ op: 'bulkSetEnabled', ids: rules.map((r) => r.id), enabled }));
       void refresh();
     },
     [rules, refresh],
@@ -155,7 +155,8 @@ export function App() {
   );
 
   const stopAll = useCallback(async () => {
-    await send({ kind: 'stopAll' });
+    const reply = await send({ kind: 'stopAll' });
+    setError(reply.ok ? null : reply.error);
     void refresh();
   }, [refresh]);
 
@@ -173,44 +174,45 @@ export function App() {
     void refresh();
   }, [refresh]);
 
-  const resetAndOpen = useCallback(async () => {
-    if (!doc) return;
+  const preset = doc?.settings.resetPresetUrl || topOrigin || '';
+  const target = validatePresetUrl(preset);
+  const openTarget = async (clear: boolean) => {
+    if (!target || busy) return;
     setResetMsg(null);
-    // Configured preset wins; otherwise reset the site the popup is on —
-    // the button should always do something sensible.
-    const preset =
-      doc.settings.resetPresetUrl !== '' ? doc.settings.resetPresetUrl : topOrigin;
-    if (preset === null || validatePresetUrl(preset) === null) {
-      setResetMsg('Open a site tab or set a reset preset URL in the manager first.');
-      return;
-    }
-    // Separately permissioned — ask at the moment of use, from this click.
-    let has = false;
-    try {
-      has = await chrome.permissions.contains({ permissions: ['browsingData'] });
-    } catch {
-      /* treated as missing */
-    }
-    if (!has) {
-      try {
-        has = await chrome.permissions.request({ permissions: ['browsingData'] });
-      } catch {
-        has = false;
-      }
-      if (!has) {
-        setResetMsg('Reset needs the browsing-data permission — it was not granted.');
-        return;
-      }
-    }
     setBusy(true);
-    const r = await send({ kind: 'resetAndOpen', mode: 'site', url: preset });
-    setBusy(false);
-    if (!r.ok) setResetMsg((r as { error?: string }).error ?? 'reset failed');
-    else if (r.reset && !r.reset.ok)
-      setResetMsg(`Reset ${r.reset.partial ? 'partially' : ''} failed: ${r.reset.failures.join(', ')}`);
-    else setResetMsg('Site data cleared — opened the preset tab.');
-    void refresh();
-  }, [doc, topOrigin, refresh]);
+    try {
+      if (clear) {
+        const key = 'resetApproval.v1';
+        // Only an explicitly configured preset can retain one-click approval.
+        const remembered = doc?.settings.resetPresetUrl && localStorage.getItem(key) === target.origin;
+        if (!remembered) {
+          const warning = isChromium
+            ? 'Cookies on sibling subdomains may also be cleared. Cache and site storage will be removed.'
+            : 'Cookies and site storage on this hostname may be cleared across ports. HTTP cache is retained.';
+          if (!window.confirm('Reset ' + target.origin + '?\n' + warning +
+            '\nOther open tabs can restore data. History stays intact.' +
+            (doc?.settings.resetPresetUrl ? '\nFuture clicks for this preset site will reset it immediately.' : ''))) return;
+        }
+        const granted = await chrome.permissions.request({ permissions: ['browsingData'] });
+        if (!granted) {
+          setResetMsg('Reset permission denied. No data cleared.');
+          return;
+        }
+        if (doc?.settings.resetPresetUrl) localStorage.setItem(key, target.origin);
+      }
+      const reply = await send(clear
+        ? { kind: 'resetAndOpen', mode: 'site', url: target.href }
+        : { kind: 'openWithRules', url: target.href });
+      if (!reply.ok) setResetMsg(reply.error);
+      else if (reply.reset && !reply.reset.ok)
+        setResetMsg('Reset incomplete. Failed categories: ' + reply.reset.failures.join(', ') +
+          '. Use Open with rules to continue without clearing again.');
+    } catch (e) {
+      setResetMsg((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const saveRule = useCallback(
     async () => {
@@ -246,11 +248,7 @@ export function App() {
   );
 
   const beginNew = useCallback(() => {
-    // No http(s) page → a site-scoped rule can't get a destination; default
-    // to 'all' so the rule is still creatable (Burp-style match-anything).
-    const scope: ScopeKind = topOrigin
-      ? (doc?.settings.defaultScope ?? 'site')
-      : 'all';
+    const scope: ScopeKind = doc?.settings.defaultScope ?? 'site';
     const r = newRule(topOrigin ?? '', scope);
     if (scope === 'tab' && tab?.id !== undefined) r.scope.tabId = tab.id;
     if (topOrigin && doc) {
@@ -277,7 +275,7 @@ export function App() {
   const sessState = state?.session ?? 'off';
   const meta = STATE_META[sessState] ?? STATE_META.off;
   const master = state?.master ?? false;
-  const preset = doc?.settings.resetPresetUrl ?? '';
+
 
   /* -------------------------------------------------------------- render */
 
@@ -330,6 +328,12 @@ export function App() {
         <p className="muted small">
           Master is ON but no supported rules are enabled — nothing is hooked.
         </p>
+      )}
+      {state?.coverage.needsAllHosts && !state.coverage.allGranted && (
+        <div className="banner">
+          Cross-site rules only work on granted sites.
+          <button className="small" onClick={() => void requestOrigins(['*']).then(refresh)}>Grant HTTP(S) access</button>
+        </div>
       )}
       {state && state.coverage.missingOrigins.length > 0 && (
         <div className="banner">
@@ -392,7 +396,8 @@ export function App() {
             <li key={r.id} className={`rule-row${r.enabled ? '' : ' off'}`} role="listitem">
               <input
                 type="checkbox"
-                checked={r.enabled}
+                disabled={r.reviewScope || state?.capabilities[r.target] === 'unavailable'}
+                checked={r.enabled && !r.reviewScope}
                 aria-label={`Enable ${r.name}`}
                 onChange={(e) => void toggleRule(r, e.target.checked)}
               />
@@ -403,6 +408,9 @@ export function App() {
                   {r.mode === 'regex' ? ' · regex' : ''}
                   {hits > 0 ? ` · ${hits} hit${hits === 1 ? '' : 's'}` : ''}
                   {unboundTab ? ' · unbound' : ''}
+                  {r.reviewScope && ' · Review scope and save'}
+                  {state?.capabilities[r.target] === 'unavailable' && ' · unavailable'}
+                  {r.group && doc?.groups.some(g => g.id === r.group && !g.enabled) && ' · group off'}
                 </span>
               </button>
               {unboundTab && (
@@ -482,13 +490,17 @@ export function App() {
         </div>
       )}
 
+      <div className="small reset-target">
+        {target ? (
+          <>{doc?.settings.resetPresetUrl ? 'Preset' : 'Current site'} · <strong>{target.origin}</strong>
+            <button className="small" disabled={busy} onClick={() => void openTarget(false)}>
+              {master && state?.hasWork ? 'Open with rules' : 'Open only'}
+            </button>
+          </>
+        ) : 'Open a website or set a preset URL in Manage.'}
+      </div>
       <footer className="sticky">
-        <button
-          className="small"
-          disabled={busy || preset === ''}
-          title={preset === '' ? 'Set a reset preset URL in the manager first' : `Clear site data, then open ${preset}`}
-          onClick={() => void resetAndOpen()}
-        >
+        <button className="small" disabled={busy || !target} onClick={() => void openTarget(true)}>
           Reset &amp; open
         </button>
         <button className="small" onClick={() => void send({ kind: 'openManager' })}>

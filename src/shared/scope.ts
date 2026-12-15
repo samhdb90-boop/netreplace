@@ -39,7 +39,8 @@ export function isRestrictedPage(url: string): boolean {
 
 /** Permission origin pattern for chrome/firefox permissions.request. */
 export function originPattern(origin: string): string {
-  return `${origin}/*`;
+  const url = new URL(origin);
+  return `${url.protocol}//${url.hostname}/*`;
 }
 
 /**
@@ -57,4 +58,32 @@ export function validatePresetUrl(raw: string): URL | null {
   } catch {
     return null;
   }
+}
+
+/** Does the granted pattern list cover the exact origin o? */
+export function grantsOrigin(patterns: string[], o: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(o);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+  const scheme = url.protocol.replace(':', '');
+  for (const p of patterns) {
+    if (p === '<all_urls>' || p === '*://*/*') return true;
+    const m = /^(\*|http|https):\/\/(\*|\*\.[^/]+|[^/]+)\/\*$/.exec(p);
+    if (!m) continue;
+    const [, ps, ph] = m;
+    if (ps !== '*' && ps !== scheme) continue;
+    if (ph === '*') return true;
+    const phost = ph!.replace(/:\d+$/, '');
+    if (phost!.startsWith('*.')) {
+      const base = phost!.slice(2);
+      if (url.hostname === base || url.hostname.endsWith(`.${base}`)) return true;
+    } else if (url.hostname === phost) {
+      return true;
+    }
+  }
+  return false;
 }

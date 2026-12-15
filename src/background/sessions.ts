@@ -1,3 +1,4 @@
+import { grantsOrigin } from '../shared/scope';
 /**
  * Global interception controller — owns the master switch, tab eligibility
  * and adapter lifecycle for the ACTIVE profile.
@@ -50,7 +51,7 @@ export class GlobalController {
   private stats = new Map<number, TabStats>();
   private globalAdapter: TabSessionAdapter | null = null;
   private globalActive = false;
-  private suspended = false;
+  private suspended: string | null = null;
   private queue: Promise<void> = Promise.resolve();
   readonly ring = new ActivityRing();
 
@@ -69,8 +70,21 @@ export class GlobalController {
     return p;
   }
 
-  /** Scan open tabs and build initial eligibility; call once after load. */
+  private grants: string[] = [];
+  private grantEpoch = 0;
+
+  async refreshGrants(): Promise<void> {
+    const epoch = ++this.grantEpoch;
+    this.grants = [];
+    const perms = await chrome.permissions.getAll().catch(() => ({ origins: [] }));
+    if (epoch !== this.grantEpoch) return;
+    this.grants = perms.origins ?? [];
+    this.notify();
+    this.docChanged();
+  }
+
   async init(): Promise<void> {
+    await this.refreshGrants();
     try {
       const all = await chrome.tabs.query({});
       for (const t of all) {
@@ -93,26 +107,34 @@ export class GlobalController {
   private hasEffectiveRules(): boolean {
     const snap = makeSnapshot(this.store.doc);
     const matrix = matrixFor(this.spec.id);
-    return snap.activeRules.some((r) => matrix[r.target] !== 'unavailable');
+    return this.grants.length > 0 && snap.activeRules.some((r) => {
+      if (matrix[r.target] === 'unavailable') return false;
+      if (r.scope.kind === 'tab') return r.scope.tabId !== undefined && this.tabs.has(r.scope.tabId);
+      if (r.scope.kind === 'site') return grantsOrigin(this.grants, r.destinationOrigin);
+      if (r.scope.kind === 'sites') return r.scope.origins.some(o => grantsOrigin(this.grants, o));
+      return true;
+    });
   }
 
   async setMaster(on: boolean): Promise<void> {
-    await this.store.apply({ op: 'setMaster', on });
+    const saved = await this.store.apply({ op: 'setMaster', on });
+    if (!saved.ok) throw new Error(saved.error);
     await this.reconcile();
   }
 
   async stopAll(): Promise<void> {
-    await this.store.apply({ op: 'setMaster', on: false });
-    await this.detachAll();
+    const saved = await this.store.apply({ op: 'setMaster', on: false });
+    await this.serial(() => this.detachAll());
+    if (!saved.ok) throw new Error(saved.error);
   }
 
   /** Pause new transformations without detaching (used by Reset & open). */
-  suspend(): void {
-    this.suspended = true;
+  suspend(origin: string): void {
+    this.suspended = origin;
   }
 
   async resume(): Promise<void> {
-    this.suspended = false;
+    this.suspended = null;
     await this.reconcile();
   }
 
@@ -147,7 +169,7 @@ export class GlobalController {
       info.origin = url ? originOf(url) : null;
       // Any real navigation (to an http(s) page OR a restricted page) ends
       // the armed window — don't stay armed on chrome:///about: pages.
-      info.armed = false;
+      if (url && url !== 'about:blank') info.armed = false;
     }
     this.tabs.set(tabId, info);
     // A tab that became ineligible (navigated to a restricted page) is
@@ -168,7 +190,7 @@ export class GlobalController {
     this.stats.delete(removedId); // don't leak counters from the replaced tab
     if (info) this.tabs.set(addedId, info);
     void this.serial(async () => {
-      await this.detachTab(removedId);
+      await this.detachTabInner(removedId);
       await this.reconcileInner();
     });
   }
@@ -194,7 +216,7 @@ export class GlobalController {
   }
 
   private async reconcileInner(): Promise<void> {
-    const need = this.masterOn() && !this.suspended && this.hasEffectiveRules();
+    const need = this.masterOn() && this.hasEffectiveRules();
     if (this.spec.global === true) {
       if (need && this.globalAdapter === null) {
         this.globalAdapter = this.spec.create(0, this.makeHooks());
@@ -374,29 +396,34 @@ export class GlobalController {
 
   /* --------------------------------------------------------- open/reset */
 
-  /**
-   * Open a URL under rules: create a controlled empty tab, verify the
-   * adapter is attached, then navigate once to the target. The tab is
-   * ALWAYS navigated — an attach problem degrades to a normal open rather
-   * than silently dropping the page (the caller reports the detail).
-   */
+  /** Navigate only after the adapter is ready. Keep failures visible. */
   async openWithRules(url: string): Promise<{ ok: boolean; error?: string }> {
-    if (this.spec.global === true) {
-      // Global adapter needs no arming — just open the page.
+    const relevant = makeSnapshot(this.store.doc).activeRules.some(r =>
+      r.scope.kind !== 'tab' && matrixFor(this.spec.id)[r.target] !== 'unavailable');
+    if (!this.masterOn() || !relevant) {
       await chrome.tabs.create({ url });
       return { ok: true };
     }
-    const tab = await chrome.tabs.create({ url: 'about:blank' });
-    if (tab.id === undefined) return { ok: false, error: 'tab creation failed' };
-    this.tabs.set(tab.id, { origin: null, armed: true });
-    await this.reconcile();
-    const entry = this.attached.get(tab.id);
-    const attachError =
-      this.masterOn() && (entry === undefined || entry.state === 'degraded')
-        ? (entry?.detail ?? 'adapter not ready on new tab')
-        : null;
-    await chrome.tabs.update(tab.id, { url }).catch(() => undefined);
-    return attachError === null ? { ok: true } : { ok: false, error: attachError };
+    if (!this.hasEffectiveRules()) return { ok: false, error: 'Grant site access before opening with rules.' };
+    const tab = await chrome.tabs.create({ url: 'about:blank', active: false });
+    const id = tab.id;
+    if (id === undefined) return { ok: false, error: 'Tab creation failed.' };
+    this.tabs.set(id, { origin: null, armed: true });
+    try {
+      await this.reconcile();
+      const entry = this.attached.get(id);
+      const ready = this.spec.global ? this.globalActive : entry?.state === 'active';
+      if (!grantsOrigin(this.grants, new URL(url).origin)) throw new Error('Grant site access before opening with rules.');
+      if (!ready || !this.masterOn() || !this.tabs.get(id)?.armed)
+        throw new Error(entry?.detail ?? 'Rules are not ready.');
+      await chrome.tabs.update(id, { url, active: true });
+      return { ok: true };
+    } catch (e) {
+      const current = await chrome.tabs.get(id).catch(() => null);
+      if (current?.url === 'about:blank' && !current.pendingUrl)
+        await chrome.tabs.remove(id).catch(() => undefined);
+      return { ok: false, error: (e as Error).message };
+    }
   }
 
   /* ------------------------------------------------------------- hooks */
@@ -404,13 +431,12 @@ export class GlobalController {
   private makeHooks(): SessionHooks {
     return {
       snapshot: () => makeSnapshot(this.store.doc),
-      gate: (tabId) => {
-        if (this.suspended) return { ok: false, reason: 'suspended' };
+      gate: (tabId, destination) => {
+        if (this.suspended && this.suspended === destination) return { ok: false, reason: 'suspended' };
         if (!this.masterOn()) return { ok: false, reason: 'master-off' };
-        if (this.spec.global === true)
-          return this.isTabEligible(tabId)
-            ? { ok: true }
-            : { ok: false, reason: 'ineligible-tab' };
+        if (!this.isTabEligible(tabId) || !grantsOrigin(this.grants, destination))
+          return { ok: false, reason: 'missing-permission' };
+        if (this.spec.global === true) return { ok: this.globalActive };
         const e = this.attached.get(tabId);
         if (!e) return { ok: false, reason: 'no-session' };
         if (e.state === 'degraded') return { ok: false, reason: 'degraded' };
@@ -482,7 +508,7 @@ export class GlobalController {
 
   /** Derive the "Why didn't it work?" answer for a tab. */
   whyFor(tabId: number, currentOrigin: string | null): WhyInfo {
-    if (this.suspended) {
+    if (this.suspended && this.suspended === currentOrigin) {
       return {
         reason: 'stopped',
         detail: 'Interception is suspended while a site reset is in progress.',

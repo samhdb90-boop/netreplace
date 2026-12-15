@@ -23,7 +23,7 @@ export interface SessionHooks {
    *  edits and toggles apply live without reattaching). */
   snapshot(): ConfigSnapshot;
   /** Runtime gate: master ON, not suspended, tab eligible & attached. */
-  gate(tabId: number): AuthorizeResult;
+  gate(tabId: number, destination: string): AuthorizeResult;
   /** Whether the tab is an eligible normal (non-incognito) tab. Global
    *  adapters use this to filter events for tabs they should never touch. */
   isTabEligible(tabId: number): boolean;

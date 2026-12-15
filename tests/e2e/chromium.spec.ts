@@ -58,7 +58,8 @@ test.beforeAll(async () => {
   const profile = profileDir;
   ctx = await chromium.launchPersistentContext(profile, {
     // Bundled Chromium: branded Chrome >= 137 ignores --load-extension.
-    headless: false,
+    headless: !!process.env.NR_CHROMIUM,
+    ...(process.env.NR_CHROMIUM ? { executablePath: process.env.NR_CHROMIUM } : {}),
     args: [
       `--disable-extensions-except=${DIST}`,
       `--load-extension=${DIST}`,
@@ -311,9 +312,17 @@ test('50 concurrent requests all pass through the pipeline', async () => {
   await demo.close();
 });
 
-test('reset & open: preset tab opens, attaches, and rules stay live', async () => {
-  const r = rule({ path: { kind: 'prefix', value: '/text' } });
-  await upsertAndStart(r);
+test('reset clears site data and rewrites the first document', async () => {
+  const seed = await ctx.newPage();
+  await seed.goto(SITE + '/html');
+  await seed.evaluate(() => {
+    document.cookie = 'nr_fixture=present; path=/';
+    localStorage.setItem('fixture', 'present');
+  });
+  await seed.goto(API + '/html');
+  await seed.evaluate(() => localStorage.setItem('fixture', 'keep'));
+  await upsertAndStart(rule({ path: { kind: 'exact', value: '/html' } }));
+  const previous = new Set(ctx.pages());
   const out = await inExtensionPage(async (preset) => {
     const before = new Set((await chrome.tabs.query({})).map((t) => t.id));
     await chrome.runtime.sendMessage({
@@ -341,16 +350,16 @@ test('reset & open: preset tab opens, attaches, and rules stay live', async () =
       if (Date.now() > deadline) return { ok: false, error: 'preset tab never attached' };
       await new Promise((r2) => setTimeout(r2, 200));
     }
-  }, `${SITE}/`);
+  }, `${SITE}/html`);
   expect(out.error).toBeUndefined();
   expect(out.ok).toBe(true);
-  // The preset page itself is under interception — a rewrite fires in it.
-  const presetPage = ctx.pages().find((p) => p.url().startsWith(`${SITE}/`));
+  const presetPage = ctx.pages().find(p => !previous.has(p));
   expect(presetPage).toBeTruthy();
-  const body = await presetPage!.evaluate(
-    async () => (await fetch('/text?cb=reset')).text(),
-  );
-  expect(body).toBe('The quick brown fox 999 jumps');
+  await expect(presetPage!.locator('#count')).toHaveText('Status: 999 items');
+  expect(await presetPage!.evaluate(() => localStorage.getItem('fixture'))).toBeNull();
+  expect(await presetPage!.evaluate(() => document.cookie)).not.toContain('nr_fixture=');
+  expect(await seed.evaluate(() => localStorage.getItem('fixture'))).toBe('keep');
+  await seed.close();
   await presetPage!.close();
 });
 

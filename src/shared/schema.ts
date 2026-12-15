@@ -171,6 +171,7 @@ export function normalizeRule(r: Partial<Rule>): Rule {
     id: r.id ?? newId('r_'),
     name: r.name ?? 'New rule',
     enabled: r.enabled ?? true,
+    ...(r.reviewScope === true ? { reviewScope: true } : {}),
     group: r.group ?? '',
     target: r.target ?? 'response-body',
     scope: normalizeScope(r.scope, destinationOrigin),
@@ -227,6 +228,10 @@ export function validateDoc(raw: unknown): DocValidation {
     }
     // 'tab' bindings are session-only — stale tabIds never survive load/import.
     if (rule.scope.kind === 'tab') delete rule.scope.tabId;
+    if (migrated) {
+      rule.reviewScope = true;
+      rule.scope = { kind: 'site', origins: [] };
+    }
     rules[rule.id] = rule;
   }
 
@@ -286,8 +291,8 @@ export function validateDoc(raw: unknown): DocValidation {
   // kind but drop stale tabIds — the binding is session-only and must be
   // rebound after a restart.
   const master = {
-    on: isObj(raw.master) && raw.master.on === true,
-    resume: isObj(raw.master) && raw.master.resume === true,
+    on: !migrated && isObj(raw.master) && raw.master.on === true,
+    resume: !migrated && isObj(raw.master) && raw.master.resume === true,
   };
 
   if (errors.length) return { ok: false, errors };
@@ -314,7 +319,7 @@ export function makeSnapshot(doc: ConfigDoc): ConfigSnapshot {
   const activeRules: Rule[] = [];
   for (const id of profile?.ruleIds ?? []) {
     const r = doc.rules[id];
-    if (!r || !r.enabled) continue;
+    if (!r || !r.enabled || r.reviewScope) continue;
     if (r.group !== '' && groupEnabled.get(r.group) === false) continue;
     activeRules.push(r);
   }

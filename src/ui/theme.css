@@ -216,3 +216,6 @@ footer.sticky {
 }
 footer.sticky > * { flex: 1; }
 footer.sticky > .linkish { flex: 0 0 auto; }
+
+.reset-target { margin: 8px 0; overflow-wrap: anywhere; }
+.reset-target button { margin-left: 6px; }

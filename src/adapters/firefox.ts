@@ -26,6 +26,9 @@ import {
   headerNameEditable,
   headerValueSafe,
   mediaEssence,
+  isBodyMediaEligible,
+  ruleMatchesMeta,
+  charsetOf,
 } from '../shared/engine/filters';
 import { originOf, pathOf } from '../shared/scope';
 import { browserApi } from '../shared/api';
@@ -75,7 +78,7 @@ interface HeadersReceivedDetails {
 export class FirefoxGlobalAdapter implements TabSessionAdapter {
   private stopping = false;
   private api = browserApi();
-  private filters = new Set<StreamFilter>();
+  private filters = new Map<StreamFilter, () => void>();
   private bufferedBodies = 0;
   private registered = false;
 
@@ -137,7 +140,7 @@ export class FirefoxGlobalAdapter implements TabSessionAdapter {
     if (this.stopping) return undefined;
     const tabId = details.tabId;
     if (tabId < 0 || !this.hooks.isTabEligible(tabId)) return undefined;
-    const g = this.hooks.gate(tabId);
+    const g = this.hooks.gate(tabId, originOf(details.url) ?? '');
     if (!g.ok) return undefined;
     const meta = this.meta(
       details.url,
@@ -176,7 +179,7 @@ export class FirefoxGlobalAdapter implements TabSessionAdapter {
     if (this.stopping) return undefined;
     const tabId = details.tabId;
     if (tabId < 0 || !this.hooks.isTabEligible(tabId)) return undefined;
-    const g = this.hooks.gate(tabId);
+    const g = this.hooks.gate(tabId, originOf(details.url) ?? '');
     if (!g.ok) return undefined;
     const headers = details.responseHeaders ?? [];
     const meta = this.meta(
@@ -190,11 +193,18 @@ export class FirefoxGlobalAdapter implements TabSessionAdapter {
 
     const snap = this.hooks.snapshot();
     const wantHeaderEdits = snap.activeRules.some((r) => r.target === 'response-header');
-    const wantBodyEdits = snap.activeRules.some((r) => r.target === 'response-body');
+    const wantBodyEdits = snap.activeRules.some((r) =>
+      r.target === 'response-body' && ruleMatchesMeta(r, meta).ok);
 
-    // Register the body filter EARLY (Firefox cache requires the filter to
-    // exist before response data starts arriving).
-    if (wantBodyEdits) this.attachBodyFilter(details, meta);
+    // Late filters cannot guarantee coverage of optimized cached scripts.
+    const charset = charsetOf(headers.find(h => h.name.toLowerCase() === 'content-type')?.value);
+    if (wantBodyEdits && isBodyMediaEligible(meta.mediaType) && meta.method !== 'HEAD' &&
+        (!charset || charset === 'utf-8' || charset === 'utf8') &&
+        details.statusCode >= 200 && ![204, 205, 206].includes(details.statusCode) &&
+        (details.statusCode < 300 || details.statusCode >= 400) &&
+        !headers.some(h => h.name.toLowerCase() === 'content-range' ||
+          (h.name.toLowerCase() === 'content-disposition' && /attachment/i.test(h.value ?? ''))))
+      this.attachBodyFilter(details, meta);
 
     if (!wantHeaderEdits) return undefined;
     const outcomes: RuleOutcome[] = [];
@@ -235,7 +245,7 @@ export class FirefoxGlobalAdapter implements TabSessionAdapter {
     } catch {
       return; // request can't be filtered (e.g. cached/background)
     }
-    this.filters.add(filter);
+
     this.bufferedBodies++;
     let finished = false;
     const chunks: ArrayBuffer[] = [];
@@ -268,6 +278,7 @@ export class FirefoxGlobalAdapter implements TabSessionAdapter {
       chunks.push(ev.data);
     };
 
+    const initialDoc = this.hooks.snapshot().doc;
     filter.onstop = () => {
       try {
         if (!overflowed) {
@@ -278,6 +289,10 @@ export class FirefoxGlobalAdapter implements TabSessionAdapter {
             off += c.byteLength;
           }
           const snap = this.hooks.snapshot();
+          if (snap.doc !== initialDoc || !this.hooks.gate(meta.tabId, meta.destinationOrigin).ok) {
+            filter.write(whole);
+            return;
+          }
           const r = bodyBytesStage(snap, meta, whole, lim, lim);
           this.hooks.record(meta.tabId, 'response', meta.method, meta.destinationOrigin, r.outcomes);
           const finalBytes = r.changed && r.body ? r.body : whole;
@@ -304,7 +319,7 @@ export class FirefoxGlobalAdapter implements TabSessionAdapter {
       }
     };
 
-    filter.onerror = () => {
+    const flushOriginal = () => {
       try {
         for (const c of chunks) filter.write(c);
       } catch {
@@ -317,6 +332,8 @@ export class FirefoxGlobalAdapter implements TabSessionAdapter {
       }
       release();
     };
+    filter.onerror = flushOriginal;
+    this.filters.set(filter, flushOriginal);
   }
 
   async start(): Promise<void> {
@@ -356,13 +373,7 @@ export class FirefoxGlobalAdapter implements TabSessionAdapter {
       /* already removed */
     }
     // Flush & release any in-flight filters.
-    for (const f of [...this.filters]) {
-      try {
-        f.disconnect();
-      } catch {
-        /* closed */
-      }
-    }
+    for (const flush of [...this.filters.values()]) flush();
     this.filters.clear();
     this.bufferedBodies = 0;
     this.registered = false;

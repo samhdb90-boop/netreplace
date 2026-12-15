@@ -59,7 +59,7 @@ export type Request =
   | { kind: 'test'; rule: Rule; sample: string; meta: SampleMeta }
   | { kind: 'getCapabilities' }
   | { kind: 'openWithRules'; url: string }
-  | { kind: 'resetAndOpen'; mode: 'site' | 'all'; url?: string }
+  | { kind: 'resetAndOpen'; mode: 'site'; url?: string }
   | { kind: 'openManager' };
 
 export interface SampleMeta {

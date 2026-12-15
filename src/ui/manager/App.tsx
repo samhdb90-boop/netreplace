@@ -616,7 +616,7 @@ export function App() {
             setDraft(
               topOrigin
                 ? newRule(topOrigin, doc?.settings.defaultScope ?? 'site')
-                : newRule('', 'all'),
+                : newRule('', doc?.settings.defaultScope ?? 'site'),
             )
           }
         >
@@ -741,7 +741,7 @@ export function App() {
                 </td>
                 <td className="mono small">{shown ? r.replace : MASK}</td>
                 <td className="mono small">
-                  {SCOPE_LABELS[r.scope.kind]}
+                  {r.reviewScope ? 'Review and save · ' : ''}{SCOPE_LABELS[r.scope.kind]}
                   {r.scope.kind === 'site' && ` · ${r.destinationOrigin || '—'}`}
                   {r.scope.kind === 'sites' && ` · ${r.scope.origins.length}`}
                   {r.scope.kind === 'tab' &&

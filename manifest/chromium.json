@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "NetReplace",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Ordered HTTP match-and-replace rules for developers and QA on sites you own or are authorized to test.",
   "minimum_chrome_version": "120",
   "permissions": ["debugger", "storage", "tabs", "webNavigation"],

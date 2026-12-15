@@ -74,7 +74,14 @@ export class DocStore {
   }
 
   private async persist(): Promise<void> {
-    await chrome.storage.local.set({ [STORAGE_KEY]: this.doc });
+    await this.save(this.doc);
+  }
+
+  private async save(next: ConfigDoc): Promise<void> {
+    const disk = structuredClone(next);
+    for (const rule of Object.values(disk.rules)) delete rule.scope.tabId;
+    await chrome.storage.local.set({ [STORAGE_KEY]: disk });
+    this.doc = next;
     this.notify();
   }
 
@@ -86,7 +93,7 @@ export class DocStore {
   }
 
   private async applyInner(op: DocOp): Promise<StoreResult> {
-    const d = this.doc;
+    let d = structuredClone(this.doc);
     const prof = () => d.profiles.find((p) => p.id === d.activeProfileId)!;
 
     switch (op.op) {
@@ -95,7 +102,8 @@ export class DocStore {
         // fail the next load()'s validateDoc and reset the entire doc.
         const c = checkRule(op.rule, new Set());
         if (!c.ok) return { ok: false, error: c.err };
-        const rule = op.rule;
+        const rule = { ...op.rule };
+        delete rule.reviewScope;
         if (!d.rules[rule.id]) prof().ruleIds.push(rule.id);
         d.rules[rule.id] = rule;
         break;
@@ -138,6 +146,7 @@ export class DocStore {
       case 'setRuleEnabled': {
         const r = d.rules[op.id];
         if (!r) return { ok: false, error: 'no such rule' };
+        if (r.reviewScope && op.enabled) return { ok: false, error: 'Review scope by editing and saving the rule first.' };
         r.enabled = op.enabled;
         break;
       }
@@ -179,7 +188,7 @@ export class DocStore {
       case 'bulkSetEnabled': {
         for (const id of op.ids) {
           const r = d.rules[id];
-          if (r) r.enabled = op.enabled;
+          if (r && !r.reviewScope) r.enabled = op.enabled;
         }
         break;
       }
@@ -239,9 +248,8 @@ export class DocStore {
         const p = previewImport(op.json, new Set(Object.keys(d.rules)));
         if (!p.preview.ok || !p.apply)
           return { ok: false, error: p.preview.errors.join('; ') || 'import failed' };
-        this.doc = p.apply(d); // apply() already bumps revision
-        await this.persist();
-        return { ok: true };
+        d = p.apply(d);
+        break;
       }
       case 'restoreRule': {
         // Undo-delete: re-add the rule to every profile it belonged to, at
@@ -263,14 +271,15 @@ export class DocStore {
       default:
         return { ok: false, error: `unknown op ${(op as { op: string }).op}` };
     }
-    d.revision++;
+    if (op.op !== 'importJson') d.revision++;
     try {
-      await this.persist();
+      await this.save(d);
     } catch (e) {
-      // Persistence failed (quota/disk): the in-memory doc already changed —
-      // still notify so reconciliation/UI never sees a silently-stale doc.
-      console.error('NetReplace: persist failed', e);
-      this.notify();
+      // Never activate an unsaved edit. OFF must still work on a full disk.
+      if (op.op === 'setMaster' && !op.on) {
+        this.doc = d;
+        this.notify();
+      }
       return { ok: false, error: `persist failed: ${(e as Error).message}` };
     }
     return { ok: true };

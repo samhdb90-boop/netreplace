@@ -6,7 +6,7 @@
  */
 
 import archiver from 'archiver';
-import { createWriteStream, copyFileSync, mkdirSync, existsSync } from 'node:fs';
+import { readFileSync, createWriteStream, copyFileSync, mkdirSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -16,6 +16,9 @@ mkdirSync(release, { recursive: true });
 
 async function zipDir(srcDir, outFile) {
   if (!existsSync(srcDir)) throw new Error(`${srcDir} does not exist — run npm run build first`);
+  const manifest = JSON.parse(readFileSync(resolve(srcDir, 'manifest.json'), 'utf8'));
+  if (manifest.host_permissions?.length || manifest.permissions.includes('browsingData'))
+    throw new Error('Refusing to package pre-granted permissions. Rebuild without NR_TEST_HOSTS.');
   await new Promise((res, rej) => {
     const out = createWriteStream(outFile);
     const zip = archiver('zip', { zlib: { level: 9 } });

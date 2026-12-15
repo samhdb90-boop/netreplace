@@ -67,6 +67,7 @@ export interface RuleScope {
 }
 
 export interface Rule {
+  reviewScope?: boolean;
   id: string; // stable: 'r' + 16 lowercase hex
   name: string;
   enabled: boolean;
