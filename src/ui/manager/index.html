@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>NetReplace — Manage rules</title>
+    <style>
+      body { max-width: 1100px; margin: 0 auto; padding: 16px; }
+      header.top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+      header.top h1 { font-size: 18px; margin: 0; }
+      header.top select { width: auto; }
+      .spacer { flex: 1; }
+      .section { border-top: 1px solid var(--border); padding-top: 10px; margin-top: 12px; }
+      table.rules input[type='checkbox'] { margin: 0; }
+      td.nowrap { white-space: nowrap; }
+      td .mono { word-break: break-all; }
+      .toolbar { display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; margin-bottom: 8px; }
+      .toolbar .field { margin-bottom: 0; }
+      .toolbar select, .toolbar input[type='text'] { width: auto; min-width: 140px; }
+      .toast {
+        position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+        background: var(--bg); border: 1px solid var(--border); border-left: 3px solid var(--warn);
+        border-radius: 6px; padding: 8px 12px; display: flex; gap: 10px; align-items: center;
+        box-shadow: 0 2px 10px rgba(0,0,0,.25); z-index: 10;
+      }
+      .groups-bar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+      .groups-bar .chip { padding: 4px 8px; }
+      .groups-bar .chip button { padding: 0 4px; border: none; background: none; }
+      .editor-panel { border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-top: 10px; }
+      tr.dragging td { opacity: .5; }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="./main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,38 @@
+{
+  "manifest_version": 3,
+  "name": "NetReplace",
+  "version": "0.2.0",
+  "description": "Ordered HTTP match-and-replace rules for developers and QA on sites you own or are authorized to test.",
+  "permissions": [
+    "webRequest",
+    "webRequestBlocking",
+    "webRequestFilterResponse",
+    "storage",
+    "tabs",
+    "webNavigation"
+  ],
+  "optional_permissions": ["browsingData"],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "background": { "scripts": ["background.js"] },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "netreplace@local.dev",
+      "strict_min_version": "128.0"
+    }
+  },
+  "action": {
+    "default_popup": "popup/index.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  }
+}

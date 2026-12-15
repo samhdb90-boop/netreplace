@@ -1,0 +1,83 @@
+# NetReplace upgrade | Instructions for the coding agent
+
+Upgrade the existing NetReplace repository in place. Preserve working features, existing rules and the two browser builds. Read BRIEFING.md, ARCHITECTURE.md, LIMITATIONS.md, RESULTS.md and START-HERE.md, then inspect the actual code and manifests. These documents describe the previous release. The behavior below supersedes the old exact-origin-only design and the old editor labels. If given only documents, request the repository before claiming a fix. Deliver code, builds, tests and corrected documentation.
+
+## 1. User acceptance story
+
+I open the extension once, see my rules in order, check any combination and switch NetReplace ON. I can set a rule to All sites once. It then applies to matching supported traffic in current and future normal tabs, even after navigating to a different site or following a redirect. I don't create a copy for each URL or click Start on every tab. I can uncheck one rule while the others keep working. I can tell which changes are active, which failed and why. I can reset a test session and open my preset URL.
+
+Work in this order. Reproduce the current behavior and capture baseline tests. Implement the scope migration and live controller. Ship the compact popup and regex editor. Verify Firefox and transport reliability. Add the separately permissioned reset feature. Test and package the release. Do not stop after planning.
+
+## 2. Separate rule scope from the master switch
+
+Change src/shared/schema.ts, store, scope, engine filters, background sessions, adapter contracts, both adapters and UI together. Search for every implicit check against the editor tab, topOrigin, approved destinations, session tab ID or exact rule origin. Changing only the dropdown will leave the old behavior intact.
+
+- One master switch for the active profile. OFF stops all interception and preserves checks. ON activates checked rules in enabled groups. Checking or unchecking applies immediately while ON, without page reload, Save, Apply or repeated Start. While OFF, checking arms a rule and shows “Ready · turn on NetReplace”. Zero active rules releases unnecessary hooks but leaves the master preference intact. Never attach just because the popup opens.
+- Give each rule a visible scope menu with **All sites**, **Selected sites**, **This site** and **This tab**. All sites matches any permitted HTTP(S) destination in eligible normal tabs regardless of the page that created the rule, initiator site, path, port or query. Use this for broad authorized QA in a dedicated test profile. No hidden hostname, path, method or media filter. Explicit advanced filters still apply. This site is the exact destination origin recorded at save. Selected sites is an editable set of destination origins. These destination scopes work across eligible tabs, including requests to a selected API from another page where permitted. This tab follows just the selected tab across sites until closed. Treat tab binding as session-only and require rebinding after restart or import.
+- Let the user choose a default scope once. Offer “Use All sites for future rules” after explicit approval. Never silently broaden existing rules. Provide bulk selection → Change scope → preview affected names/count → confirm. Remember the user's choice separately from runtime host permission. Explain broad access once, request required optional HTTP(S) grants from a user gesture and show a persistent All sites indicator. On denial or revocation, show the missing coverage and preserve narrower working rules. Never claim full coverage on partial grants.
+- Migrate netreplace.doc.v1 with a validated versioned migration. Preserve the old per-tab and origin restrictions for legacy rules until the user chooses to convert them. Preserve IDs, order, group state, profiles, selectors, literal/regex settings and enabled flags. Back up the prior document locally until migration validates. Imports never activate broader access by themselves. Test migration twice and recovery from interrupted writes.
+- Persist checked states. Default to master OFF after browser restart. Provide an explicit “Resume after browser restart” preference for approved scopes only where verified. Manual OFF, Stop all, revoked permission or user debugger cancellation must take precedence. Never loop reattachment after cancellation. Distinguish a background worker waking up from a browser restart.
+
+## 3. Make All sites real
+
+- Chromium uses per-tab chrome.debugger sessions. Reconcile existing and newly created eligible tabs, updates, replacements, reopened tabs, navigation, closed tabs, debugger conflicts and permission changes. Register listeners before enumeration and deduplicate races. Use a single background controller, a configuration revision and per-tab lifecycle state. Avoid duplicate attachments. Keep the native debugger notification visible. Release only sessions owned by NetReplace.
+- For broad rules remove the old stop-on-origin-change behavior and update the actual Fetch patterns and stage subscriptions. Reevaluate the request URL at each hop, including the new destination after a redirect. Apply request rules to the actual outgoing method and available body. A 303 may produce a GET with no body. Never reconstruct the original POST. A 307/308 may preserve a body. Do not edit redirect response bodies. Process the final eligible response independently. Never replay traffic.
+- For Firefox use centrally registered webRequest listeners and runtime checks for current enabled rules, effective permissions and eligible tab ownership. Verify permissions for both initiating page and destination where required. Never rely on a tabId captured when the rule was saved for All sites.
+- Browser-wide mode covers eligible, observable tab traffic. Exclude restricted pages, private windows, unrelated extensions and unattributable traffic. Report attachment failures and gaps for frames, workers, cache and startup. New tabs may send the first request before attachment. Measure that race. For a guaranteed test start, add **Open with rules** using a controlled empty tab, wait for verified adapter readiness, then navigate once to the preset URL. If readiness fails, offer Retry or Open without rules. Never silently reload or resubmit a page.
+- Apply changes to existing sessions including enabling a previously unused response stage. Check revision and stop state before committing pending edits. Discard stale plans safely. Preserve rule order, direction isolation, one resolution per pause and existing body limits. Audit the documented 30-second watchdog. Never race a pending Fetch.getResponseBody with a continuation or Fetch.disable. Test stop during reads, detach and high concurrency.
+- Keep existing text and header safeguards. All sites changes the destination filter only. Never promise every payload. Give precise skip reasons for compressed, missing, oversized, incomplete, binary, streaming, multipart, unsupported charset or protected data. Preserve privacy of activity logs.
+
+## 4. Make the popup the rule manager for daily use
+
+Show the list immediately, including rules created on other sites. No current-site filter by default. Use the exact labels **Request body**, **Response body**, **Request headers**, **Response headers** in editors, rows, help, import warnings and docs. Optional tooltips can explain direction. Remove “what I send/receive” as primary labels.
+
+- Top row shows master ON/OFF, checked count, effective coverage and Stop all. Second row shows active profile, New rule and Manage. Keep at least three complete rows visible without scrolling at normal zoom. Scroll only the list for longer profiles. Sticky footer shows Reset & open and recent diagnostics.
+- Each row has an actual checkbox, editable name, target, scope, visible Regex indicator, hit count and Edit. Show a masked or user-revealed Find → Replace summary. Clicking a checkbox never opens the editor. Support keyboard toggling, quick search, enable/disable selected and drag or keyboard sorting. Preserve execution order under filtering. Synchronize popup, manager and badge immediately. Show failed saves and roll back UI state.
+- Show enabled separately from effective status. Examples include “Group off”, “Permission needed”, “Firefox limitation”, “Waiting for tab” and “3 tabs active · 1 unavailable”. Explain the last known skip without storing payloads or guessing.
+- Keep the editor compact. Target, scope, Find, Replace, **Regex** checkbox, Match case, Replace all, Test, Save. Keep JSON field, form field, header name where relevant, method, path and media filters accessible. Saving an enabled rule while ON updates live sessions. Make any restrictive filters visible in the row details.
+
+## 5. Regex parity where supported
+
+Reuse the bounded SafeRegex VM. Place the Regex checkbox beside Find. Literal mode is the default and treats dollar signs and backslashes literally. Regex mode accepts raw patterns without slash delimiters. Show numbered captures $1 through $9 and $$ for a literal dollar. Explain supported syntax in a short expandable help panel. Do not advertise full Burp compatibility. Preserve the current rejection of unsupported lookaround, pattern backreferences, named groups, empty matches and excessive repeats. No unbounded fallback.
+
+Use the same code in preview and live edits. Show highlighted matches, captured values, output, count and inline validation errors before saving. Test this exact example in both directions on synthetic plain text.
+
+- Find `item-([0-9]+)`
+- Replace `product-$1`
+- Input `item-445 item-800`
+- Regex and Replace all checked gives `product-445 product-800`
+- With Replace all unchecked only the first changes. With Regex unchecked the sample has zero matches.
+
+## 6. Fix and prove Firefox behavior
+
+Firefox's standard blocking webRequest API does not expose an outgoing body replacement field. Keep Request body visible but disabled with a clear reason. Preserve imported rules and never silently convert them to Response body. Burp is a separate proxy. Keep the extension native, with no proxy, certificates, page monkey patches or duplicate submissions.
+
+Treat Firefox Response body as implemented but unverified. Reproduce on real Firefox with an uncompressed UTF-8 text fixture first. Verify the actual production manifest, requested grants, background lifecycle and listener registration. Audit the documented creation of filterResponseData in onHeadersReceived. For scripts Firefox's optimized cache requires early creation in onBeforeRequest. Create candidate filters early where required, correlate by request ID and redirect lifecycle, decide eligibility from headers, and pass through excluded streams exactly once. Test cache hits, split UTF-8, matches across chunks, overflow, cancellation, redirects, stop, malformed data and network error. Ensure every stream closes or disconnects correctly. Verify what the page actually receives. Do not diagnose every Firefox failure as a cache issue.
+
+## 7. Reset & open
+
+Add a separate **Reset & open** button with a small settings control. The goal is repeatable local test sessions. Never describe this as a new browser identity or promise that a site will forget a visit.
+
+- Save a validated absolute HTTP(S) preset locally. Reject embedded credentials, executable schemes and privileged URLs. Display the exact destination before saving. Avoid logging or exporting the URL. Default to the preset site, even if another tab is currently selected. Never infer deletion scope from an All sites replacement rule.
+- **Site reset** is the normal one-click operation after initial setup and explicit approval of the deletion scope. Clear supported cookies, local storage, IndexedDB, Cache Storage, service workers and cache for the chosen site where safely targetable. Warn that Chrome cookie deletion can affect the entire registrable domain including sibling subdomains. Show affected scope before enabling one click. Handle open tabs that could restore data. Ask before closing tabs containing unsaved work. Use a fresh tab without an opener for the new page session. Never silently broaden a site operation to browser-wide deletion.
+- **Clear browser data & open** is an optional separate destructive action for a dedicated test profile. Require fresh confirmation every time with an itemized all-time selection including cookies, browsing history, cache and supported site storage. Explain that it can sign the user out across sites and may affect synced data. Never erase passwords, bookmarks, autofill, downloaded files, extension rules or browser settings. No automatic reset on startup, navigation or web-page messages. Provide Cancel before deletion.
+- Use browser-specific browsingData support and least-privilege optional permissions. Unsupported options may be ignored. Verify support for each category and scope before calling. Chrome origin filtering cannot limit browsing history. Firefox hostname filtering covers only certain categories. Never pass an empty scope or unsupported filter and assume it is safe. Omit unsupported items and explain them. Keep history out of the default site reset. Offer the browser's own data settings for unsupported operations.
+- Run the reset in the background so closing the popup cannot interrupt it. Prevent double clicks. Suspend affected rules, resolve in-flight work, coordinate relevant tabs, await deletion, report partial failures and open the preset once only after success or an explicit user decision. Preserve the prior master state. When rules were ON use Open with rules for the preset. When OFF leave them OFF. Never let a page trigger the reset.
+- Test deletion only in disposable browser profiles with synthetic data. Verify cleared and retained values across two unrelated test domains, sibling subdomains and separate ports. Ports alone do not isolate cookies. Test cancel, denied permissions, missing scope, unsupported filters, partial failure, duplicate clicks, open tabs, history retention, settings retention and first-navigation coverage.
+
+## 8. Release gates and evidence
+
+1. Create three checked rules on site A. Apply one All sites request rule, one All sites response rule and one A-only rule. Visit B in the same tab, in a previously open tab and in a new tab. Use a cross-origin API and redirects 302/303/307/308. Verify the exact expected destination, method, bytes and number of submissions at the fixture server and final response in the page. Test the first navigation separately from later requests. Report any missed first requests.
+2. Toggle the middle rule while traffic runs. Verify the others keep working, no direction leaks occur, disabled rules stop, new response subscriptions work, popup closure changes nothing and Stop all prevents future edits. Verify permission revocation, browser restart, debugger cancellation and migration from actual v1 data.
+3. Test the regex example, invalid expressions, Unicode and the existing literal 445 → 543 case. Verify both header directions and unchanged duplicate headers. Run 50 concurrent requests and report edits, skips, errors, hangs and duplicate submissions. Never count a preview as network proof.
+4. Test the extracted production ZIP in clean profiles without NR_TEST_HOSTS. Document automated fixture builds separately. Record bundled Chromium, branded Chrome, Edge, Brave and Firefox in separate rows. The prior results attribute Chromium 160 tests to Chrome. Correct that. Reconcile 62 versus 65 unit tests from a fresh run. Firefox manifest lint does not prove installation or runtime interception.
+5. Run typecheck, lint, unit, integration, build and package commands. Supply updated source, Chromium and Firefox ZIPs, a short migration guide, popup screenshots with three rules, exact tested versions and a single consistent results matrix across all five documents. State tested, failed, unavailable and unverified separately. Include rollback instructions and protect existing user configuration.
+
+Official references to verify during implementation
+
+- https://developer.chrome.com/docs/extensions/reference/api/debugger
+- https://chromedevtools.github.io/devtools-protocol/tot/Fetch/
+- https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/BlockingResponse
+- https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/filterResponseData
+- https://developer.chrome.com/docs/extensions/reference/api/browsingData
+- https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/browsingData/RemovalOptions
