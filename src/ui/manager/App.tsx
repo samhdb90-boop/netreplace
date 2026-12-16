@@ -31,12 +31,21 @@ import { diffPair, ruleProblems } from '../editor-utils';
 import {
   docOp,
   getActiveTab,
-  getActivity,
   getDoc,
   onPush,
   send,
   testRule,
 } from '../client';
+import { explain, report } from '../../shared/diagnostics';
+
+function downloadLog(events: ActivityEvent[]) {
+  const url = URL.createObjectURL(new Blob([report(events)], { type: 'application/json' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'NetReplace-diagnostics-' + Date.now() + '.json';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 const MASK = '••••••';
 const CAPS = navigator.userAgent.includes('Firefox') ? FIREFOX_CAPS : CHROMIUM_CAPS;
@@ -57,6 +66,10 @@ const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v
 
 export function App() {
   const [doc, setDoc] = useState<ConfigDoc | null>(null);
+  const [traceUntil, setTraceUntil] = useState(0);
+  const [filterLog, setFilterLog] = useState('all');
+  const activityPanel = useRef<HTMLDetailsElement>(null);
+  const [changingTrace, setChangingTrace] = useState(false);
   const [activity, setActivity] = useState<ActivityEvent[]>([]);
   const [topOrigin, setTopOrigin] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -92,9 +105,12 @@ export function App() {
   /* ------------------------------------------------------------- loading */
 
   const refresh = useCallback(async () => {
-    const [d, a] = await Promise.all([getDoc(), getActivity()]);
+    const [d, a] = await Promise.all([getDoc(), send({kind: 'getActivity'})]);
     setDoc(d);
-    setActivity(a);
+    if (a.ok) {
+      setActivity(a.activity ?? []);
+      setTraceUntil(a.traceUntil ?? 0);
+    }
     setRevealed(new Set()); // re-mask secrets on every reload
     if (d) {
       // Selection may only contain rules of the ACTIVE profile.
@@ -351,12 +367,23 @@ export function App() {
 
   /* -------------------------------------------------------------- render */
 
+  const tracing = traceUntil > Date.now();
+  const visibleLog = activity.filter(e => filterLog === 'all' ||
+    (filterLog === 'requests' ? e.direction === 'request' :
+      e.outcome === 'failed' || (e.observation?.status ?? 0) >= 400 ||
+      ['network-failure', 'cancelled', 'unavailable'].includes(e.observation?.result ?? '') ||
+      e.observation?.validation.startsWith('invalid'))).reverse();
   const testDiff = testResult ? diffPair(testResult.sample, testResult.text) : null;
 
   return (
     <div>
       <header className="top">
         <h1>NetReplace — Manage rules</h1>
+        <button className="small" onClick={() => {
+          if (!activityPanel.current) return;
+          activityPanel.current.open = true;
+          activityPanel.current.scrollIntoView({block: 'start'});
+        }}>Diagnostics{tracing ? ' · ON' : ''}</button>
         <label className="visually-hidden" htmlFor="profile-sel">
           Active profile
         </label>
@@ -854,10 +881,25 @@ export function App() {
       </div>
 
       {/* Activity */}
-      <details className="section">
+      <details className="section" ref={activityPanel} style={{scrollMarginTop: 70}}>
         <summary>
-          Activity log <span className="muted small">({activity.length} events)</span>
+          Activity log · Diagnostics <span className="muted small">({activity.length} / {LIMITS.activityRing})</span>
         </summary>
+        <p className="muted small">Newest first · Kept in memory until cleared, evicted or the background worker restarts.
+          Applied means the browser accepted an edit. Even HTTP 200 can contain an application error.</p>
+        {CAPS === CHROMIUM_CAPS && <div className="banner">
+          <button className="small" disabled={changingTrace} onClick={async () => {
+            setChangingTrace(true);
+            const reply = await send({kind: 'trace', enabled: !tracing});
+            if (!reply.ok) setError('Could not change HTTP tracing.');
+            await refresh();
+            setChangingTrace(false);
+          }}>{tracing ? 'Stop HTTP trace' : 'Start HTTP trace (5 min)'}</button>
+          <span className="small"> {tracing ? 'Active until ' + fmtTime(traceUntil) + '. ' : ''}
+            Chrome sends network events for attached tabs with site access. Only edited requests are linked to HTTP results.
+            No request or response contents are saved in the log.</span>
+        </div>}
+        <p className="muted small">Export omits sites, tab IDs, rule names and raw errors. It includes event times and counts.</p>
         <div className="row" style={{ margin: '8px 0' }}>
           <button
             className="small"
@@ -875,9 +917,18 @@ export function App() {
           >
             Reset counters
           </button>
+          <select aria-label="Filter activity" value={filterLog} onChange={e => setFilterLog(e.target.value)}>
+            <option value="all">All events</option>
+            <option value="requests">Requests</option>
+            <option value="errors">Errors and warnings</option>
+          </select>
+          <button className="small" disabled={!visibleLog.length} onClick={() => downloadLog(visibleLog)}>
+            Export redacted JSON ({visibleLog.length})
+          </button>
         </div>
-        {activity.length === 0 ? (
-          <p className="muted small">No activity recorded yet.</p>
+        <div style={{overflowX: 'auto', maxHeight: '60vh'}}>
+        {visibleLog.length === 0 ? (
+          <p className="muted small">No events in this view.</p>
         ) : (
           <table className="rules">
             <thead>
@@ -890,17 +941,17 @@ export function App() {
                 <th scope="col">Rule</th>
                 <th scope="col">Repl.</th>
                 <th scope="col">Outcome</th>
-                <th scope="col">Reason</th>
+                <th scope="col">Diagnostics</th>
               </tr>
             </thead>
             <tbody>
-              {activity.map((e) => (
+              {visibleLog.map((e) => (
                 <tr key={e.seq}>
                   <td className="mono small">{fmtTime(e.time)}</td>
                   <td className="small">{e.tabId}</td>
                   <td className="mono small">{e.origin}</td>
                   <td className="small">{e.method}</td>
-                  <td className="small">{e.direction}</td>
+                  <td className="small">{e.target ?? e.direction}</td>
                   <td className="small">{e.ruleName}</td>
                   <td className="small">{e.replacements}</td>
                   <td>
@@ -912,12 +963,13 @@ export function App() {
                       {e.outcome}
                     </span>
                   </td>
-                  <td className="small muted">{e.reason ?? ''}</td>
+                  <td className="small muted">{explain(e)}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         )}
+        </div>
       </details>
 
       {/* Settings */}

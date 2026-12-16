@@ -206,6 +206,8 @@ export interface StageResult {
 }
 
 export interface ActivityEvent {
+  target?: RuleTarget;
+  observation?: import('./diagnostics').Observation;
   seq: number;
   time: number;
   tabId: number;

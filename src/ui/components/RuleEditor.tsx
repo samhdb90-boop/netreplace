@@ -16,6 +16,7 @@ import {
   ruleProblems,
   summarize,
 } from '../editor-utils';
+import { inspectBody, reasonCode } from '../../shared/diagnostics';
 import { testRule } from '../client';
 
 export interface RuleEditorProps {
@@ -41,7 +42,13 @@ export function RuleEditor({ rule, doc, topOrigin, tabId, caps, onChange }: Rule
   const [sample, setSample] = useState(
     isHeader ? 'QA-Mode: 445' : '{"id":"445","reference":"445"}',
   );
-  const [testOut, setTestOut] = useState<{ text: string; count: number; skipped?: string } | null>(null);
+  const [media, setMedia] = useState('application/json');
+  const testMedia = isHeader ? null : rule.selector.kind === 'form-field'
+    ? 'application/x-www-form-urlencoded' : rule.selector.kind === 'json-pointer' ? 'application/json' : media;
+  const key = JSON.stringify([rule, testMedia, sample, topOrigin, tabId]);
+  const [tested, setTested] = useState('');
+  const [lastTest, setTestOut] = useState<{ text: string; count: number; skipped?: string } | null>(null);
+  const testOut = tested === key ? lastTest : null;
   const [testing, setTesting] = useState(false);
 
   const problems = useMemo(() => ruleProblems(rule), [rule]);
@@ -71,6 +78,7 @@ export function RuleEditor({ rule, doc, topOrigin, tabId, caps, onChange }: Rule
   };
 
   const runTest = async () => {
+    setTested(key);
     setTesting(true);
     setTestOut(null);
     const meta = {
@@ -81,14 +89,7 @@ export function RuleEditor({ rule, doc, topOrigin, tabId, caps, onChange }: Rule
         'http://practice.local',
       method: 'POST',
       path: rule.path?.value ?? '/echo',
-      mediaType:
-        rule.target.endsWith('-body')
-          ? rule.selector.kind === 'json-pointer'
-            ? 'application/json'
-            : rule.selector.kind === 'form-field'
-              ? 'application/x-www-form-urlencoded'
-              : 'application/json'
-          : null,
+      mediaType: testMedia,
     };
     const r = await testRule(rule, sample, meta);
     setTesting(false);
@@ -100,6 +101,7 @@ export function RuleEditor({ rule, doc, topOrigin, tabId, caps, onChange }: Rule
     setTestOut({ text: r.text ?? sample, count: r.replacements ?? 0, ...(skipped ? { skipped } : {}) });
   };
 
+  const check = testOut && !isHeader ? inspectBody(testMedia, sample, testOut.text) : null;
   const diff = testOut ? diffPair(sample, testOut.text) : null;
 
   return (
@@ -447,7 +449,14 @@ export function RuleEditor({ rule, doc, topOrigin, tabId, caps, onChange }: Rule
 
       {/* Local sample preview — same code path as live execution. */}
       <div className="field">
-        <label htmlFor="re-sample">Local sample (preview only — never sent anywhere)</label>
+        <label htmlFor="re-sample">Local sample · Use fictional data only</label>
+        {!isHeader && rule.selector.kind === 'whole' && <label>Sample content type
+          <select value={media} onChange={e => setMedia(e.target.value)}>
+            <option value="application/json">JSON</option>
+            <option value="text/plain">Plain text</option>
+            <option value="application/x-www-form-urlencoded">URL-encoded form</option>
+          </select>
+        </label>}
         <textarea
           id="re-sample"
           rows={3}
@@ -462,7 +471,15 @@ export function RuleEditor({ rule, doc, topOrigin, tabId, caps, onChange }: Rule
             <span className="chip">{testOut.count} replacement{testOut.count === 1 ? '' : 's'}</span>
           )}
         </div>
-        {testOut?.skipped && <p className="warn-text small">Skipped: {testOut.skipped}</p>}
+        {testOut?.skipped && <p className="warn-text small">No edit · {reasonCode(testOut.skipped) === 'other' ? 'test failed' : reasonCode(testOut.skipped)}</p>}
+        {check && <p className="small" role="status">{check.format.toUpperCase()} · {check.validation} · UTF-8 · {check.result}</p>}
+        {testOut?.skipped && reasonCode(testOut.skipped) === 'invalid-json-result' &&
+          <p className="warn-text small">The proposed edit broke JSON. After shows the unchanged input.</p>}
+        {testOut && testOut.count > 1 && <p className="warn-text small">Multiple matches. Review every changed field.</p>}
+        {diff && <><strong className="small">Before</strong>
+          <div className="sample-box">{diff.beforeSegs.map((s,i) =>
+            <span key={i} className={s.kind === 'del' ? 'del' : ''}>{s.t}</span>)}</div>
+          <strong className="small">After</strong></>}
         {diff && testOut && (
           <div className="sample-box" aria-live="polite">
             {diff.afterSegs.map((s, i) =>

@@ -37,6 +37,7 @@ import {
 } from '../shared/engine/filters';
 import { originOf, pathOf } from '../shared/scope';
 import { call } from '../shared/api';
+import { inspectBody, networkCode, type Observation } from '../shared/diagnostics';
 
 type FetchStage = 'request' | 'response';
 
@@ -69,12 +70,24 @@ interface RequestPausedParams {
 interface Pause {
   stage: FetchStage;
   expired: boolean;
+  /** True once a continue/fulfill command has been accepted by the browser —
+   *  the finally path uses it to guarantee every pause gets a resolution. */
+  resolved: boolean;
   done: Promise<void>;
   finish: () => void;
   timer: ReturnType<typeof setTimeout>;
 }
 
 const PAUSE_TIMEOUT_MS = 30_000;
+/** getResponseBody wait bound — must stay under PAUSE_TIMEOUT_MS so the
+ *  watchdog still owns expiry of genuinely stuck exchanges. */
+const BODY_READ_TIMEOUT_MS = 12_000;
+/** Max time stop()/reconfigure() waits for in-flight pauses to settle. */
+const DRAIN_TIMEOUT_MS = 8_000;
+
+function delay(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
 
 function b64encode(bytes: Uint8Array): string {
   let bin = '';
@@ -117,16 +130,78 @@ class ChromiumTabAdapter implements TabSessionAdapter {
     this.target = { tabId };
   }
 
+  private traceUntil = 0;
+  private pending = new Map<string, { info: Observation; start: number; timer: ReturnType<typeof setTimeout> }>();
+
+  private finish(id: string, result: Observation['result'], status?: number, code?: string): void {
+    const item = this.pending.get(id);
+    if (!item) return;
+    clearTimeout(item.timer);
+    this.pending.delete(id);
+    item.info.result = result;
+    if (code) item.info.networkCode = code;
+    if (status !== undefined) item.info.status = status;
+    item.info.elapsedMs = Math.max(0, Date.now() - item.start);
+    this.hooks.updated?.();
+  }
+
+  private endTrace(): void {
+    this.traceUntil = 0;
+    for (const id of this.pending.keys()) this.finish(id, 'unavailable');
+  }
+
+  async trace(until: number): Promise<void> {
+    if (!this.attached || this.stopping) return;
+    const enable = until > Date.now();
+    if (!enable) this.endTrace();
+    try {
+      await this.send(enable ? 'Network.enable' : 'Network.disable',
+        enable ? { maxPostDataSize: 0 } : {});
+      if (enable) this.traceUntil = until;
+    } catch {
+      this.endTrace();
+      this.hooks.note(this.tabId, 'request', '', '', enable ? 'trace-unavailable' : 'trace-stop-failed');
+    }
+  }
+
+  private observe(id: string | undefined, info: Observation): void {
+    if (this.traceUntil <= Date.now()) return;
+    if (!id) { info.result = 'unavailable'; return; }
+    if (this.pending.has(id)) this.finish(id, 'unavailable');
+    if (this.pending.size >= 100) this.finish(this.pending.keys().next().value!, 'unavailable');
+    info.result = 'pending';
+    this.pending.set(id, { info, start: Date.now(),
+      timer: setTimeout(() => this.finish(id, 'unavailable'), 60_000) });
+  }
+
   private onEvent = (
     source: chrome.debugger.Debuggee,
     method: string,
     params?: object,
   ): void => {
     if (source.tabId !== this.tabId) return;
+    if (method.startsWith('Network.') && this.traceUntil > Date.now() && this.pending.size) {
+      // Only retain a numeric status or a fixed outcome for an already edited request.
+      const event = params as { requestId?: string; errorText?: string; corsErrorStatus?: object; response?: { status?: number };
+        redirectResponse?: { status?: number }; canceled?: boolean } | undefined;
+      const id = event?.requestId;
+      if (!id || !this.pending.has(id)) return;
+      if (method === 'Network.loadingFailed') {
+        this.finish(id, event?.canceled ? 'cancelled' : 'network-failure', undefined,
+          event?.corsErrorStatus ? 'CORS' : networkCode(event?.errorText));
+      } else {
+        const status = method === 'Network.responseReceived' ? event?.response?.status :
+          method === 'Network.requestWillBeSent' ? event?.redirectResponse?.status : undefined;
+        if (status && Number.isInteger(status) && status >= 100 && status <= 599)
+          this.finish(id, 'response', status);
+      }
+      return;
+    }
     if (method === 'Fetch.requestPaused') {
       this.handlePaused(params as RequestPausedParams).catch(() => {
-        // Resolution errors are handled inside handlePaused; a throw here is
-        // a last-resort guard — surface it and attempt one final passthrough.
+        const p = params as RequestPausedParams;
+        this.hooks.note(this.tabId, p.responseStatusCode !== undefined || p.responseErrorReason
+          ? 'response' : 'request', '', '', 'adapter-error');
       });
     }
     // Fetch.authRequired: not handled — continueWithAuth untouched.
@@ -135,6 +210,7 @@ class ChromiumTabAdapter implements TabSessionAdapter {
   private onDetach = (source: chrome.debugger.Debuggee): void => {
     if (source.tabId !== this.tabId) return;
     this.attached = false;
+    this.endTrace();
     this.hooks.onInterruption(this.tabId, 'debugger-disconnected');
   };
 
@@ -220,8 +296,13 @@ class ChromiumTabAdapter implements TabSessionAdapter {
     try {
       if (patterns.length === 0) {
         // Zero applicable work: release interception hooks, keep the
-        // debugger session so re-enabling rules needs no reattach.
-        await Promise.all([...this.pauses.values()].map(p => p.done));
+        // debugger session so re-enabling rules needs no reattach. The wait
+        // is bounded — a hung sendCommand must not deadlock reconfigure.
+        await Promise.race([
+          Promise.all([...this.pauses.values()].map(p => p.done)),
+          delay(DRAIN_TIMEOUT_MS),
+        ]);
+        this.releasePauses();
         await this.send('Fetch.disable', {});
       } else {
         await this.send('Fetch.enable', { patterns });
@@ -261,8 +342,14 @@ class ChromiumTabAdapter implements TabSessionAdapter {
 
   async stop(): Promise<void> {
     this.stopping = true;
-    // A body read owns its pause until the browser settles the command.
-    await Promise.all([...this.pauses.values()].map(p => p.done));
+    this.endTrace();
+    // A body read owns its pause until the browser settles the command —
+    // but a hung sendCommand must not deadlock shutdown; detach anyway.
+    await Promise.race([
+      Promise.all([...this.pauses.values()].map(p => p.done)),
+      delay(DRAIN_TIMEOUT_MS),
+    ]);
+    this.releasePauses();
     // 2) Disable our Fetch domain and release only OUR session.
     try {
       if (this.attached) await this.send('Fetch.disable', {});
@@ -286,9 +373,33 @@ class ChromiumTabAdapter implements TabSessionAdapter {
     );
   }
 
+  /**
+   * Send a pause-resolution command and mark the pause resolved on success.
+   * Returns false on failure so callers can fall back — an unresolved pause
+   * hangs the underlying request forever (user-visible breakage).
+   */
+  private async resolve(requestId: string, method: string, params: Record<string, unknown>): Promise<boolean> {
+    const p = this.pauses.get(requestId);
+    if (p?.resolved) return true; // watchdog or an earlier resolution owns it
+    // Own the pause BEFORE the async send: a command was dispatched, so a
+    // late watchdog must not emit a second one. On failure we hand the
+    // ownership back so the fallback paths can still retry the release.
+    if (p) p.resolved = true;
+    try {
+      await this.send(method, params);
+      return true;
+    } catch {
+      if (p) p.resolved = false;
+      return false;
+    }
+  }
+
   private async continuePassthrough(requestId: string, _stage: FetchStage): Promise<void> {
     // continueRequest legally releases both request- and response-stage pauses.
-    await this.send('Fetch.continueRequest', { requestId });
+    if (!(await this.resolve(requestId, 'Fetch.continueRequest', { requestId }))) {
+      this.hooks.note(this.tabId, _stage, '', '', 'continue-rejected');
+      throw new Error('continueRequest rejected');
+    }
   }
 
   private meta(p: RequestPausedParams, stage: FetchStage): StageMeta {
@@ -330,11 +441,19 @@ class ChromiumTabAdapter implements TabSessionAdapter {
     let finish!: () => void;
     const done = new Promise<void>(resolve => { finish = resolve; });
     const pause: Pause = {
-      stage, done, finish, expired: false,
-      // Expiring the edit must never send a competing continuation.
+      stage, done, finish, expired: false, resolved: false,
+      // A pause must never outlive its watchdog: if nothing has resolved it
+      // by PAUSE_TIMEOUT_MS, take ownership and release the browser request.
+      // The in-flight handler's late resolution then no-ops via resolve()'s
+      // resolved guard (single-owner invariant).
       timer: setTimeout(() => {
         pause.expired = true;
-        this.hooks.note(this.tabId, stage, '', '', 'slow-browser-command');
+        if (pause.resolved) return;
+        pause.resolved = true;
+        this.send('Fetch.continueRequest', { requestId }).then(
+          () => this.hooks.note(this.tabId, stage, '', '', 'slow-browser-command'),
+          () => this.hooks.note(this.tabId, stage, '', '', 'unresolved-pause'),
+        );
       }, PAUSE_TIMEOUT_MS),
     };
     this.pauses.set(requestId, pause);
@@ -345,6 +464,17 @@ class ChromiumTabAdapter implements TabSessionAdapter {
     p.finish();
     clearTimeout(p.timer);
     this.pauses.delete(requestId);
+  }
+
+  /** Teardown after a bounded drain: stop orphaned timers/bookkeeping on
+   *  pauses whose sendCommand never came back (CDP-side state dies with the
+   *  detach anyway). */
+  private releasePauses(): void {
+    for (const p of this.pauses.values()) {
+      clearTimeout(p.timer);
+      p.finish();
+    }
+    this.pauses.clear();
   }
 
   private async handlePaused(p: RequestPausedParams): Promise<void> {
@@ -364,7 +494,7 @@ class ChromiumTabAdapter implements TabSessionAdapter {
         return;
       }
       if (p.responseErrorReason || meta.destinationOrigin === '') {
-        this.hooks.note(this.tabId, meta.direction, meta.method, '', 'unknown-origin');
+        this.hooks.note(this.tabId, meta.direction, meta.method, '', p.responseErrorReason ? 'network-error' : 'unknown-origin');
         await this.continuePassthrough(requestId, stage);
         return;
       }
@@ -375,6 +505,16 @@ class ChromiumTabAdapter implements TabSessionAdapter {
       if (stage === 'request') await this.handleRequestStage(requestId, p, meta);
       else await this.handleResponseStage(requestId, p, meta);
     } finally {
+      // Guaranteed resolution: ANY path that left the pause unresolved must
+      // still release the browser request — a dangling pause hangs the page.
+      if (!pause.resolved) {
+        try {
+          await this.send('Fetch.continueRequest', { requestId });
+          pause.resolved = true;
+        } catch {
+          this.hooks.note(this.tabId, stage, '', '', 'unresolved-pause');
+        }
+      }
       const tracked = this.pauses.get(requestId);
       if (tracked) this.untrack(requestId, tracked);
       else {
@@ -420,6 +560,7 @@ class ChromiumTabAdapter implements TabSessionAdapter {
 
     // Body rewrite — only when we actually HAVE the complete post body.
     let newPostData: string | null = null;
+    let observation: Observation | undefined;
     const charset = charsetOf(objHeaderGet(p.request.headers, 'content-type'));
     if (wantBodyEdits && charset && !['utf-8', 'utf8'].includes(charset)) {
       this.hooks.note(this.tabId, 'request', meta.method, meta.destinationOrigin, 'unsupported-charset');
@@ -430,20 +571,38 @@ class ChromiumTabAdapter implements TabSessionAdapter {
       } else {
         const bodyBytes = new TextEncoder().encode(p.request.postData);
         const r = bodyBytesStage(snap, meta, bodyBytes, lim, lim);
-        outcomes.push(...r.outcomes);
-        if (r.changed && r.body) newPostData = b64encode(r.body);
+        if (r.reason) this.hooks.note(this.tabId, 'request', meta.method, meta.destinationOrigin, r.reason);
+        for (const o of r.outcomes) {
+          outcomes.push(!r.changed && o.outcome === 'applied'
+            ? { ...o, outcome: 'skipped', reason: 'no-net-change', replacements: 0 } : o);
+        }
+        if (r.changed && r.body) {
+          newPostData = b64encode(r.body);
+          observation = inspectBody(meta.mediaType, p.request.postData, new TextDecoder().decode(r.body));
+        }
       }
     } else if (wantBodyEdits && p.request.hasPostData === true) {
       // Body exists but was not delivered — never guess or rebuild.
       this.hooks.note(this.tabId, 'request', meta.method, meta.destinationOrigin, 'missing-postdata');
+    } else if (wantBodyEdits && ['POST', 'PUT', 'PATCH'].includes(meta.method)) {
+      this.hooks.note(this.tabId, 'request', meta.method, meta.destinationOrigin, 'no-body');
     }
 
 
     const params: Record<string, unknown> = { requestId };
     if (newPostData !== null) params.postData = newPostData;
     if (headerChanged) params.headers = headers;
-    await this.send('Fetch.continueRequest', params);
-    this.hooks.record(this.tabId, 'request', meta.method, meta.destinationOrigin, outcomes);
+    if (observation) this.observe(p.networkId, observation);
+    // If the parametrized continue is rejected, retry bare — some Chrome
+    // versions refuse postData on certain request types; the request must
+    // still be released rather than left paused.
+    if (!(await this.resolve(requestId, 'Fetch.continueRequest', params))) {
+      this.hooks.note(this.tabId, 'request', meta.method, meta.destinationOrigin, 'continue-rejected');
+      await this.resolve(requestId, 'Fetch.continueRequest', { requestId });
+      if (observation && p.networkId) this.finish(p.networkId, 'unavailable');
+      return;
+    }
+    this.hooks.record(this.tabId, 'request', meta.method, meta.destinationOrigin, outcomes, observation);
   }
 
   /* ----------------------------------------------------- response stage */
@@ -499,20 +658,22 @@ class ChromiumTabAdapter implements TabSessionAdapter {
     }
 
     if (!wantBodyEdits && headerChanged) {
-      // Header-only edit: prefer continueResponse (no body round-trip).
-      try {
-        await this.send('Fetch.continueResponse', {
+      // Header-only edit: prefer continueResponse (no body round-trip). The
+      // body stays original → keep length/validators; only hop-by-hop fields
+      // are unsafe to re-emit.
+      if (
+        await this.resolve(requestId, 'Fetch.continueResponse', {
           requestId,
           responseCode: status,
           ...(p.responseStatusText ? { responsePhrase: p.responseStatusText } : {}),
-          responseHeaders: editedHeaders,
-        });
+          responseHeaders: editedHeaders.filter((h) => !HOP_BY_HOP.has(h.name.toLowerCase())),
+        })
+      ) {
         this.hooks.record(this.tabId, 'response', meta.method, meta.destinationOrigin, outcomes);
         return;
-      } catch {
-        // continueResponse unsupported → fall through to the verified
-        // equivalent: getResponseBody + fulfillRequest with original body.
       }
+      // continueResponse unsupported → fall through to the verified
+      // equivalent: getResponseBody + fulfillRequest with original body.
     }
 
     const charset = charsetOf(headerGet(headers, 'content-type'));
@@ -530,10 +691,15 @@ class ChromiumTabAdapter implements TabSessionAdapter {
     }
     this.bufferedBodies++;
     try {
-      const res = (await this.send('Fetch.getResponseBody', { requestId })) as {
-        body: string;
-        base64Encoded: boolean;
-      };
+      // getResponseBody waits for the complete download — on slow, streamed
+      // or cached responses it can stall far past the app's own timeout,
+      // so bound it: on timeout we release the pause untouched.
+      const res = (await Promise.race([
+        this.send('Fetch.getResponseBody', { requestId }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('body-read-timeout')), BODY_READ_TIMEOUT_MS),
+        ),
+      ])) as { body: string; base64Encoded: boolean };
       if (this.stopping || this.pauses.get(requestId)?.expired || !this.gate(meta.destinationOrigin).ok ||
           snap.doc !== this.hooks.snapshot().doc) {
         return this.continuePassthrough(requestId, 'response');
@@ -553,16 +719,22 @@ class ChromiumTabAdapter implements TabSessionAdapter {
         return this.continuePassthrough(requestId, 'response');
       }
       const finalBytes = r.changed && r.body ? r.body : bytes;
-      const finalHeaders = r.changed
-        ? reconcileHeaders(editedHeaders, finalBytes.length)
-        : editedHeaders;
-      await this.send('Fetch.fulfillRequest', {
-        requestId,
-        responseCode: status,
-        ...(p.responseStatusText ? { responsePhrase: p.responseStatusText } : {}),
-        responseHeaders: finalHeaders,
-        body: b64encode(finalBytes),
-      });
+      // We hold decoded bytes either way — always reconcile (fresh length,
+      // no stale encoding/validators/hop-by-hop fields).
+      const finalHeaders = reconcileHeaders(editedHeaders, finalBytes.length);
+      if (
+        !(await this.resolve(requestId, 'Fetch.fulfillRequest', {
+          requestId,
+          responseCode: status,
+          ...(p.responseStatusText ? { responsePhrase: p.responseStatusText } : {}),
+          responseHeaders: finalHeaders,
+          body: b64encode(finalBytes),
+        }))
+      ) {
+        this.hooks.note(this.tabId, 'response', meta.method, meta.destinationOrigin, 'fulfill-rejected');
+        await this.continuePassthrough(requestId, 'response');
+        return;
+      }
       this.hooks.record(this.tabId, 'response', meta.method, meta.destinationOrigin, outcomes);
     } catch {
       // Reading/fulfilling failed: try to release the pause unchanged rather
@@ -579,7 +751,23 @@ class ChromiumTabAdapter implements TabSessionAdapter {
   }
 }
 
-/** After a body change: fix length, drop stale validators/encodings. */
+/**
+ * After a body read: fix length, drop stale validators/encodings and
+ * hop-by-hop fields. Forwarding e.g. `transfer-encoding: chunked` on a
+ * fulfilled response corrupts the wire message (framing mismatch).
+ */
+const HOP_BY_HOP = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+  'alt-svc',
+]);
+
 function reconcileHeaders(headers: HeaderEntry[], newLen: number): HeaderEntry[] {
   const out: HeaderEntry[] = [];
   for (const h of headers) {
@@ -588,6 +776,7 @@ function reconcileHeaders(headers: HeaderEntry[], newLen: number): HeaderEntry[]
     if (lower === 'content-encoding') continue; // we decoded → send identity
     if (lower === 'etag') continue; // stale validator
     if (lower === 'content-md5') continue;
+    if (HOP_BY_HOP.has(lower)) continue;
     out.push(h);
   }
   out.push({ name: 'Content-Length', value: String(newLen) });

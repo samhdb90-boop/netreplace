@@ -37,6 +37,7 @@ interface AttachEntry {
   state: AttachState;
   detail?: string;
   adapter: TabSessionAdapter;
+  observingUntil?: number;
 }
 
 /** Per-tab counters + diagnostics — shared by per-tab and global adapters. */
@@ -54,6 +55,29 @@ export class GlobalController {
   private suspended: string | null = null;
   private queue: Promise<void> = Promise.resolve();
   readonly ring = new ActivityRing();
+  traceUntil = 0;
+  private traceTimer?: ReturnType<typeof setTimeout>;
+
+  private async syncTrace(tabId: number, entry: AttachEntry): Promise<void> {
+    if (!entry.adapter.trace || entry.state !== 'active') return;
+    const origin = this.tabs.get(tabId)?.origin;
+    const until = this.traceUntil > Date.now() && origin && grantsOrigin(this.grants, origin) &&
+      makeSnapshot(this.store.doc).activeRules.some(r => r.target === 'request-body')
+      ? this.traceUntil : 0;
+    if ((entry.observingUntil ?? 0) === until) return;
+    entry.observingUntil = until;
+    await entry.adapter.trace(until);
+  }
+
+  setTrace(enabled: boolean): Promise<void> {
+    return this.serial(async () => {
+      clearTimeout(this.traceTimer);
+      this.traceUntil = enabled ? Date.now() + 300_000 : 0;
+      if (enabled) this.traceTimer = setTimeout(() => void this.setTrace(false), 300_000);
+      await Promise.all([...this.attached].map(([id, e]) => this.syncTrace(id, e)));
+      this.notify();
+    });
+  }
 
   constructor(
     private spec: AdapterSpec,
@@ -117,12 +141,14 @@ export class GlobalController {
   }
 
   async setMaster(on: boolean): Promise<void> {
+    if (!on && this.traceUntil) await this.setTrace(false);
     const saved = await this.store.apply({ op: 'setMaster', on });
     if (!saved.ok) throw new Error(saved.error);
     await this.reconcile();
   }
 
   async stopAll(): Promise<void> {
+    if (this.traceUntil) await this.setTrace(false);
     const saved = await this.store.apply({ op: 'setMaster', on: false });
     await this.serial(() => this.detachAll());
     if (!saved.ok) throw new Error(saved.error);
@@ -247,7 +273,10 @@ export class GlobalController {
     if (need) {
       for (const tabId of this.eligibleTabIds()) {
         const cur = this.attached.get(tabId);
-        if (cur && (cur.state === 'active' || cur.state === 'starting')) continue;
+        if (cur && (cur.state === 'active' || cur.state === 'starting')) {
+          await this.syncTrace(tabId, cur);
+          continue;
+        }
         if (cur && cur.state === 'degraded') continue; // no retry storms
         await this.attachTabInner(tabId, cur?.adapter);
       }
@@ -274,6 +303,7 @@ export class GlobalController {
     try {
       await adapter.start();
       entry.state = 'active';
+      await this.syncTrace(tabId, entry);
       delete entry.detail;
       // A doc revision may have landed mid-attach — refresh patterns once so
       // a stale buildPatterns() result can't outlive the revision.
@@ -443,11 +473,13 @@ export class GlobalController {
         return { ok: true };
       },
       isTabEligible: (tabId) => this.isTabEligible(tabId),
-      record: (tid, direction, method, destinationOrigin, outcomes) => {
+      updated: () => this.notify(),
+      record: (tid, direction, method, destinationOrigin, outcomes, observation) => {
         const s = this.statsFor(tid);
         for (const o of outcomes) {
           this.ring.pushOutcome(
-            { time: Date.now(), tabId: tid, origin: destinationOrigin, method, direction },
+            { time: Date.now(), tabId: tid, origin: destinationOrigin, method, direction,
+              observation: o.target === 'request-body' && o.outcome === 'applied' ? observation : undefined },
             o,
           );
           if (o.outcome === 'applied') s.replacements += o.replacements;
@@ -471,7 +503,8 @@ export class GlobalController {
           ruleId: '',
           ruleName: '(stage)',
           replacements: 0,
-          outcome: 'skipped',
+          outcome: ['adapter-error', 'network-error', 'continue-rejected', 'trace-unavailable', 'trace-stop-failed'].includes(reason)
+            ? 'failed' : 'skipped',
           reason,
         });
         this.statsFor(tid).lastWhy = {

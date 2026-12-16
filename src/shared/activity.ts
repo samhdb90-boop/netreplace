@@ -21,7 +21,7 @@ export class ActivityRing {
     base: Omit<ActivityEvent, 'seq' | 'ruleId' | 'ruleName' | 'replacements' | 'outcome' | 'reason'>,
     o: RuleOutcome,
   ): void {
-    this.push({ ...base, ruleId: o.ruleId, ruleName: o.ruleName, replacements: o.replacements, outcome: o.outcome, reason: o.reason });
+    this.push({ ...base, target: o.target, ruleId: o.ruleId, ruleName: o.ruleName, replacements: o.replacements, outcome: o.outcome, reason: o.reason });
     if (o.outcome === 'applied') this.replacements += o.replacements;
   }
 

@@ -187,8 +187,11 @@ async function handle(req: Request): Promise<Reply> {
         const r = await store.apply(req.op);
         return r.ok ? { ok: true } : { ok: false, error: r.error ?? 'op failed' };
       }
+      case 'trace':
+        await sessions.setTrace(req.enabled === true);
+        return { ok: true, traceUntil: sessions.traceUntil };
       case 'getActivity':
-        return { ok: true, activity: sessions.ring.entries() };
+        return { ok: true, activity: sessions.ring.entries(), traceUntil: sessions.traceUntil };
       case 'clearActivity':
         sessions.ring.clear();
         broadcast();
@@ -220,7 +223,7 @@ async function handle(req: Request): Promise<Reply> {
           activeRules: [{ ...req.rule, enabled: true }],
         };
         const meta: StageMeta = {
-          tabId: -1,
+          tabId: req.rule.scope.kind === 'tab' ? (req.rule.scope.tabId ?? -1) : -1,
           topOrigin: req.meta.destinationOrigin,
           destinationOrigin: req.meta.destinationOrigin,
           method: req.meta.method,
@@ -282,7 +285,7 @@ async function handle(req: Request): Promise<Reply> {
 }
 
 chrome.runtime.onMessage.addListener((req: Request, _sender, sendResponse) => {
-  if (req.kind === 'resetAndOpen' || req.kind === 'openWithRules') {
+  if (req.kind === 'resetAndOpen' || req.kind === 'openWithRules' || req.kind === 'trace') {
     const trusted = ['popup/index.html', 'manager/index.html'].some(
       path => _sender.url === chrome.runtime.getURL(path));
     if (_sender.id !== chrome.runtime.id || !trusted) {

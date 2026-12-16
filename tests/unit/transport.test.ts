@@ -7,7 +7,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function fixture() {
+async function fixture(hangOn: string[] = []) {
   const doc = defaultDoc();
   const r = { ...newRule('https://one.test'), find: '445', replace: '999' };
   doc.rules[r.id] = r;
@@ -23,6 +23,7 @@ async function fixture() {
     onDetach: event,
     sendCommand: (_: object, method: string, _args: object, cb: (v?: object) => void) => {
       methods.push(method);
+      if (hangOn.includes(method)) return; // dispatched but never acked
       if (method === 'Fetch.getResponseBody') resolveRead = cb;
       else cb();
     },
@@ -47,16 +48,32 @@ async function fixture() {
   };
 }
 
-it('does not compete with a pending read when timeout and Stop overlap', async () => {
+it('releases the pause after the bounded body-read timeout', async () => {
   vi.useFakeTimers();
   const { methods, adapter, pause, read } = await fixture();
   pause('identity');
+  // 12s body-read timeout → the pause is released untouched rather than
+  // held hostage by a read that never settles.
   await vi.advanceTimersByTimeAsync(31000);
+  expect(methods).toEqual(['Fetch.enable', 'Fetch.getResponseBody', 'Fetch.continueRequest']);
   const stopping = adapter.stop();
-  expect(methods).toEqual(['Fetch.enable', 'Fetch.getResponseBody']);
-  read();
+  read(); // late resolution resolves into nothing — no competing command
   await stopping;
   expect(methods).toEqual(['Fetch.enable', 'Fetch.getResponseBody', 'Fetch.continueRequest', 'Fetch.disable']);
+});
+
+it('watchdog releases the pause when the resolution command never comes back', async () => {
+  vi.useFakeTimers();
+  // continueRequest is dispatched but never acked — the pause must still be
+  // released exactly once and stop() must not hang.
+  const { methods, adapter, pause } = await fixture(['Fetch.continueRequest']);
+  pause('gzip');
+  await vi.advanceTimersByTimeAsync(31000);
+  expect(methods).toEqual(['Fetch.enable', 'Fetch.continueRequest']);
+  const stopping = adapter.stop();
+  await vi.advanceTimersByTimeAsync(9000); // DRAIN_TIMEOUT
+  await stopping;
+  expect(methods).toEqual(['Fetch.enable', 'Fetch.continueRequest', 'Fetch.disable']);
 });
 
 it('continues encoded responses without requesting a decoded copy', async () => {

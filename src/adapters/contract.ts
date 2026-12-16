@@ -12,6 +12,7 @@
  */
 
 import type { ConfigSnapshot, RuleOutcome, Settings } from '../shared/types';
+import type { Observation } from '../shared/diagnostics';
 
 export interface AuthorizeResult {
   ok: boolean;
@@ -34,7 +35,10 @@ export interface SessionHooks {
     method: string,
     destinationOrigin: string,
     outcomes: RuleOutcome[],
+    observation?: Observation,
   ): void;
+  /** Live observation update — lets listeners repaint trace rows. */
+  updated?(): void;
   /** One-off stage skip/failure with a short reason. */
   note(
     tabId: number,
@@ -60,6 +64,9 @@ export interface TabSessionAdapter {
    *  interception patterns without a full stop/start. Optional — adapters
    *  that re-derive everything per request may omit it. */
   reconfigure?(): Promise<void>;
+  /** Enable/disable network-outcome tracing (Network domain) until a
+   *  timestamp; 0 disables. Optional — global adapters may omit it. */
+  trace?(until: number): Promise<void>;
 }
 
 export interface AdapterSpec {

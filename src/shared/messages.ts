@@ -60,6 +60,7 @@ export type Request =
   | { kind: 'getCapabilities' }
   | { kind: 'openWithRules'; url: string }
   | { kind: 'resetAndOpen'; mode: 'site'; url?: string }
+  | { kind: 'trace'; enabled: boolean }
   | { kind: 'openManager' };
 
 export interface SampleMeta {
@@ -130,6 +131,8 @@ export type Reply =
       granted?: boolean;
       /** resetAndOpen reply. */
       reset?: { ok: boolean; partial: boolean; failures: string[] };
+      /** trace reply / getState tracing state. */
+      traceUntil?: number;
     }
   | { ok: false; error: string };
 
